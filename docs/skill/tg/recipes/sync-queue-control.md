@@ -16,7 +16,7 @@ A load was started earlier and the user asks what is running, how far it is, or 
 
 ## Prepare
 
-The Daemon is running. Looking needs no login. Stopping changes only the queue; messages already saved stay.
+Use a running Daemon. Listing jobs and cancelling all work without login. Cancelling one chat requires login. A per-chat status lookup may also need login if the Daemon has no retained job for that chat.
 
 ## Commands
 
@@ -35,16 +35,16 @@ tg chat sync cancel --all           # every queued job and the running one; answ
 
 ## Notes
 
-- States: `queued` waits, `running` loads, `waiting_flood` waits out a Telegram pause by itself (`wait_seconds`), `done`, `failed` (`error_code`, `error`), `cancelled`. `source` is `manual` for a command and `background` for the schedule.
+- Check `state`: `queued`, `running` and `waiting_flood` are active. For `done`, read `complete` and `depth_reached`. For `failed`, read `error_code` and `error`.
 - `cancel --all` also cancels a scheduled job; the schedule goes on at its next run. It needs no login and no connection.
-- The queue lives in Daemon memory: a Daemon restart empties it, and nothing resumes by itself.
+- Restarting the Daemon clears the queue. Saved history remains, and the scheduler starts a new schedule if enabled.
 
 ## Pitfalls
 
 - A cancel does not lift a `FLOOD_WAIT` pause that the account already has.
-- `cancelled` and `failed` are not finished loads. To continue, run `start` or `queue` again: it goes on from the saved `oldest_id`.
+- To resume a cancelled or failed load, start it again for the chat. For a batch, [preview the selection again](sync-active-chats.md).
 - Chat names are not in the JSON of `chat sync status`; the human `tg status` shows them.
 
 ## Verify
 
-`tg chat sync status` shows the cancelled jobs as `cancelled`, or an empty list when nothing is left; `cancel --all` answers `cancelled: N`.
+Check that the target jobs are no longer active. `cancel --all` returns `cancelled: N`; the list can still show entries with `state: cancelled`. A later scheduled job can appear with `source: background`.

@@ -3,7 +3,7 @@ title: Start the Daemon at login on macOS
 task: «запускай tg при старте компьютера», «автозапуск демона», «чтобы демон сам стартовал после перезагрузки», «отключи автозапуск»
 writes: true
 access: [none]
-commands: [autostart status, autostart on, autostart off, daemon status]
+commands: [autostart status, autostart on, autostart off]
 live_checked: no
 tags: [daemon, macos, launchd, autostart]
 ---
@@ -12,36 +12,37 @@ tags: [daemon, macos, launchd, autostart]
 
 ## When to use
 
-The user wants the Daemon to come up by itself after a restart of the Mac or after a login, or to turn that off. For starting it once, `tg daemon start` is enough.
+The user wants the Daemon to start at macOS login or wants to turn autostart off.
 
 ## Prepare
 
-macOS and the installed `tg` (for example `~/.local/bin/tg`); say so to the user if `tg` runs from a build folder. The change touches the login items of the machine, so do it only on request. The profile needs its login and saved settings first; own credentials in `TG_API_ID` and `TG_API_HASH` do not work with autostart (unset them and use the official client preset).
+Use an installed `tg` and a profile with a saved official client preset. Run the commands for the chosen profile. See [Daemon and auth](../references/daemon-auth.md#start-at-login-macos) for prerequisites and errors.
 
 ## Commands
 
+Check the job file, launchd state and executable before making a change:
+
 ```bash
-tg autostart status            # is the job installed and loaded, and which binary does it run
-tg autostart on                # install and load it for the profile
-tg daemon status               # the Daemon answers
-tg autostart off               # unload and delete the job when the user asks to stop autostarting
+tg autostart status --profile work
 ```
 
-Another profile has its own job: `tg autostart on --profile work`.
+Choose the command the user requested. Run `on` to enable or replace the job. If the request is to enable autostart and the expected job is already loaded, report that state. Run `off` to disable autostart and stop the Daemon if launchd is running it.
+
+```bash
+# Enable or replace
+tg autostart on --profile work
+# Disable
+tg autostart off --profile work
+```
 
 ## Notes
 
-- The job starts at login, not at power-on before login, and restarts the Daemon only after a crash. `tg daemon stop` leaves it stopped until the next login.
-- A Daemon you started by hand is not under launchd: `on` then writes the job file but does not load it (`loaded: false`, the reason in `note`), and launchd loads it at the next login. To put the daemon under launchd now, run `tg daemon stop` and then `tg autostart on` again.
-- `executable` in `status` is the binary the job runs. After `tg` moved or was rebuilt elsewhere, run `tg autostart on` again.
-- The job file lives in `~/Library/LaunchAgents/` and holds no secret; its stderr goes to `launchd.err` in the profile directory.
+When a Daemon is already running by hand, `on` saves the job for the next login. To hand it over to launchd now, get approval for the interruption, stop the Daemon, then run `on`.
 
 ## Pitfalls
 
-- Exit code 2: not macOS, own `TG_API_ID`/`TG_API_HASH` are set, or `tg` is a temporary build. Exit code 1 carries the `launchctl` message; the job file stays for the owner to look at.
-- After a reboot the history sync queue is empty; run the batch again ([sync-active-chats](sync-active-chats.md)).
-- Do not enable it without being asked, and do not run `off` to "fix" a crashing Daemon: read `tg daemon logs --tail 50` first.
+Replacing a loaded job can stop the Daemon and defer the new job until the next login. Check the current state first and get approval before interrupting a running Daemon.
 
 ## Verify
 
-`tg autostart status` shows `enabled: true` and `loaded: true` with the expected `executable`. After the next login `tg daemon status` answers without a manual start.
+Run `autostart status` again. After `on`, check for `enabled: true`, the expected `executable` and either `loaded: true` now or `loaded: false` with a deferral `note` in the `on` response. After `off`, check that both fields are false.

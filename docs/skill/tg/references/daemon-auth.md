@@ -23,7 +23,7 @@ tg auth status                     # whether the account is logged in and who it
 
 **`tg status`.** Shows the daemon’s state and active settings in five sections: vector index, transcription, history, Telegram and storage. It makes no Telegram request and works after login is lost. Use `tg daemon status` for machine-readable daemon state. Explicit `--format json|jsonl|toon` returns exit code 2.
 
-**Background load block.** `daemon status` has a `background_sync` block: `state` (`disabled`, `waiting_window`, `waiting_interval`, `running`), `next_run_at`, `last_run_at`, `last_result` and `last_chat_id`. The scheduled load is on by default; `background_sync.enabled` controls it and requires a Daemon restart. Do not change it unless the owner asks. With `--idle-timeout` the Daemon may stop before a run, because waiting for the schedule does not count as activity.
+**Scheduled history.** In `tg daemon status`, read `background_sync.enabled`, the Daemon's local `window.start` and `window.end`, and `state` (`disabled`, `waiting_window`, `waiting_interval`, `running`). Use `next_run_at` for the next scheduled run, `current_chat_id` for the active chat when one has been picked, and `last_run_at`, `last_result` and `last_chat_id` for the previous run. Read `last_chat_id` with `last_result`: a skipped run can leave the previous chat ID in place. Waiting for the schedule does not count as activity for `--idle-timeout`. See [history and scheduling](history.md#deep-history-load) for settings and cancellation.
 
 **Semantic search block.** `daemon status` has a `semantic_search` block (always present) and `tg status` a `VECTOR INDEX` section: `disabled` while `semantic_search.enabled` is off, otherwise the indexer state (`idle`, `indexing`, `unavailable`, `model_missing`, `error`), the model and `indexed` of `total` fragments. `unavailable` means Ollama does not answer and `model_missing` that it lacks the model (`ollama pull bge-m3`); `tg search` keeps working by words in every state. The feature is on by default and a change requires a Daemon restart.
 
@@ -35,22 +35,12 @@ Exit code 3: the Daemon is not running, see "Start the Daemon" in `SKILL.md`. Ex
 
 ## Start at login (macOS)
 
-`tg autostart` makes launchd start the Daemon of a profile at every login and again after a crash. It changes the login items of the machine, so run `on` and `off` only when the user asks; `status` only looks.
+Use `tg autostart status` first. `enabled` means the job file exists, `loaded` means launchd knows the job, and `executable` is the binary in the file. The macOS `tg status` dashboard also shows the autostart state.
 
-```bash
-tg autostart status          # enabled (job file exists), loaded (launchd knows it), executable (the binary it runs)
-tg status                    # on macOS the Autostart row of the Telegram block says the same in one line
-tg autostart on              # write ~/Library/LaunchAgents/dev.tg-cli.daemon.plist and load it
-tg autostart off             # unload the job and delete the file
-tg autostart on --profile work   # another profile: its own job dev.tg-cli.daemon.work
-```
-
-- **What the job runs.** `tg daemon start --foreground` with the full path of the running binary, with the settings saved for the profile (the official client preset included). Run `on` with the installed `tg` (for example `~/.local/bin/tg`): a temporary build or a `go run` binary is refused with exit code 2, and a moved binary shows up as a stale `executable` in `status` (run `on` again to replace the job).
-- **Secrets.** Own application credentials (`TG_API_ID`, `TG_API_HASH`) are never written to the job file; `on` refuses with exit code 2 while they are set. The job file has no secret otherwise.
-- **Stop.** The job restarts the Daemon only after a failure. `tg daemon stop` ends it with exit code 0 and launchd leaves it stopped until the next login; a stop from `off` also stops the Daemon launchd ran.
-- **A Daemon started by hand** is not under launchd. `on` then writes the job file but does not load it (`loaded: false`, a `note`): launchd loads it at the next login. To put the daemon under launchd now, `tg daemon stop` and then `tg autostart on` again. Starting a profile that already has a Daemon is not an error and creates no second one.
-- **After a reboot** the history sync queue is empty (it lives in the memory of the Daemon): see [sync-active-chats](../recipes/sync-active-chats.md). Only macOS: on another system all three commands give exit code 2.
-- **Not verified on a live account:** the real `launchctl bootstrap`, the start after a reboot and the restart after a crash (`FEATURES.md`, item 2.13); tests use a stub `launchctl`.
+- `autostart on` writes the profile's LaunchAgent to run the installed binary with `daemon start --foreground`. Use a saved official client preset. Temporary binaries and own application credentials in `TG_API_ID` or `TG_API_HASH` give exit code 2. These credentials never go into the job file.
+- If no Daemon answers for the profile, `on` tries to load the job immediately. If a Daemon answered before any unload, `on` writes the job with `enabled: true`, `loaded: false` and a `note`. It will load at the next login. This applies to a manually started Daemon and to a replacement that first unloads the existing job and can stop its Daemon.
+- `autostart off` unloads the job and removes its file. Unloading stops the Daemon that launchd ran. `daemon stop` alone leaves the job installed for the next login. Launchd restarts the Daemon after a failure.
+- Outside macOS, autostart commands return exit code 2. For the operator sequence, see [the autostart recipe](../recipes/autostart-daemon.md). For live verification status, see `FEATURES.md` item 2.13.
 
 ## Config
 
