@@ -13,15 +13,11 @@ The Daemon turns voice messages, video notes and (on request) videos into text o
 
 ## Get the text of one message
 
-```bash
-tg voice install --check                     # what is missing (ffmpeg, runtime, model, vad)
-tg message transcribe @release_team 4711 --wait 120s
-tg message transcribe @release_team 4711 --wait 120s --fields text,source,pending
-```
+Use `message context --local` first. It and `message export --local` include a finished `transcription` with `text`, `source` and `engine`. Live context, `message get` and `message history` read Telegram without this stored field. Use the [one-message recipe](../recipes/transcribe-voice.md) for the commands.
 
-A finished answer has `text`, `source: "local"`, `engine: "gigaam-v3"` and `queued: true`; a stored text comes back at once with `cached: true`. `pending: true` means the job did not finish within `--wait` (60 s by default, 600 s at most): it keeps running, so ask again later. A failure is an error with `error.reason`: `engine_missing` (exit code 2: run `tg voice install`, check `ffmpeg`), `too_large` or `too_long` (exit code 2: the file is above the limit of its kind, nothing was downloaded), `download`, `convert`, `engine`, `disk` (exit code 1), `cancelled`. `--telegram` asks Telegram instead (Premium, voice messages and video notes only) and replaces a local text. A video or a video note recorded without sound is not an error: the job ends `done` with the reason `no_audio` (the engine does not run) and the answer has an empty `text`.
-
-To read stored texts without starting anything, use the commands that read the local database: `tg message context <chat> <id> --local` and `tg message export <chat> --local` carry a finished transcription as `transcription` (`text` untrusted, `source`, `engine`) beside the message. `message get`, `message history` and the live `message context` read Telegram and do not.
+- `message transcribe` uses the local queue by default. With `cached: true`, it returns the stored result and its actual `source`, which can be `telegram`. `queued: true` means the local queue produced the answer. `pending: true` means the job continues after the command returns.
+- `--wait` defaults to 60 seconds. The maximum is 600 seconds locally and 90 seconds with `--telegram`. Telegram transcription supports voice messages and video notes, needs Premium or a free trial, and can replace a local transcript. Repeating a pending Telegram request may spend another trial attempt. See `docs/cli/messages-read.md` for Telegram errors.
+- `voice list` reports each local job's `state` and `reason`. `done` with `no_audio` or `no_speech` is a successful empty transcript. A missing engine or media limit can give exit code 2. Failed and cancelled jobs give exit code 1. Read `error.reason` for the cause.
 
 ## Read the queue
 

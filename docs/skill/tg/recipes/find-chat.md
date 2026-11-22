@@ -29,7 +29,7 @@ tg chat info -- -1001234567890                   # description, size, settings
 
 ## Notes
 
-- `chat list` returns new chats first, `--limit` is 1 to 500. Only visible chats count. Pass `next_cursor` to `--cursor` with the same `--type` until the cursor is absent.
+- Pass `next_cursor` to `--cursor` with the same `--type` until the cursor is absent. After a Daemon restart or a change to chat visibility, begin again without `--cursor`.
 - `tg search --scope chats` searches only among already saved chats. If a chat was never read, find it through `chat list` or `chat resolve`.
 - Put a negative id after `--`.
 

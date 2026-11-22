@@ -101,7 +101,7 @@ A chat is given as `@username`, a numeric id (Bot API: a user is positive, a gro
 - [references/daemon-auth.md](references/daemon-auth.md): Daemon, start at login (`autostart`), login, transport, proxy, config, build.
 - [references/settings.md](references/settings.md): profile settings, overrides, apply timing and owner-only access commands.
 - [references/web.md](references/web.md): local browser viewer, listen address and URL handling.
-- [references/admin.md](references/admin.md): dialogs, folders, sessions, profile.
+- [references/admin.md](references/admin.md): choose commands for contacts, sessions, privacy, folders, invites and stickers.
 - [references/safety.md](references/safety.md): command classes, access settings, foreign text, secrets, what is irreversible.
 - [references/errors.md](references/errors.md): exit codes by symptom.
 
@@ -113,6 +113,8 @@ One scenario per file in [recipes/](recipes/): when to use, prepare, commands, n
 - [channel-digest](recipes/channel-digest.md): a digest of a channel or chat for a period.
 - [unread-triage](recipes/unread-triage.md): what unread messages have accumulated and where.
 - [search-across-chats](recipes/search-across-chats.md): search in one chat, in the local database and in Telegram's global search.
+- [semantic-index-diagnose](recipes/semantic-index-diagnose.md): diagnose Ollama, vector fallback and index coverage.
+- [saved-messages-search](recipes/saved-messages-search.md): find a Saved Messages source, tag or message.
 - [load-full-history](recipes/load-full-history.md): load the whole chat history into the database and wait for the end.
 - [sync-recent-history](recipes/sync-recent-history.md): load only the last N messages, days or months of one chat, or everything since a date.
 - [sync-active-chats](recipes/sync-active-chats.md): queue the history load of a batch of chats, for example the people written to in the last 60 days.
