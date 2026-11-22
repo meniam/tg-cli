@@ -13,15 +13,15 @@ tg auth login                      # the human runs this (! tg auth login): numb
 tg auth status                     # whether the account is logged in and who it is
 ```
 
-`tg daemon start` is idempotent: for a profile with a live Daemon it reports that Daemon and does not start a second one. To tell which Daemons run, use `scripts/tg-doctor.sh` (every profile on disk, the selected one in detail, a `verdict:` line; see "First run" in `SKILL.md`) or, for one profile, `tg --profile <name> daemon status`. Exit code 3 means nothing answers on the socket of that profile. Any other failure of `daemon status` (for example a sandbox that blocks the socket) is not "stopped": do not start a Daemon on it. Exit code 4 means no login, a lost login or an `--expect-user` mismatch: check `data.authorized` and the profile in `tg daemon status` before asking for a login.
+A background `daemon start` reports the existing Daemon when the profile already has one. Follow [First run](../SKILL.md#first-run) to select the profile and interpret doctor verdicts.
 
-**Profiles.** There is no command that lists profiles. They are the directories `<home>/<profile>/` that hold `session.json` or `daemon.sock` (`home` is in `tg config show`; `db` and `models` are not profiles). With several profiles, never choose one yourself: ask the user and pass `--profile <name>` to every command.
+**Profiles.** There is no command that lists profiles. They are the directories `<home>/<profile>/` that hold `session.json` or `daemon.sock` (`home` is in `tg config show`; `db` and `models` are not profiles).
 
 **Transport.** Set it at start: `tg daemon start --transport wss` or `tg daemon start --transport auto`. Choose `auto` when TCP may be blocked: it starts with TCP and recreates the client on WSS of the same DC after a connection or handshake error, and also if TCP did not become `ready` within 10 seconds. WSS stays until the Daemon stops. To change the network of a running Daemon, first run `daemon stop`.
 
 **Proxy.** `TG_CLI_PROXY='socks5://...' tg daemon start`. SOCKS5 works with TCP and WSS. An HTTP proxy `http://user:password@host:port` works only with WSS and `auto`; with it `auto` uses WSS at once, and the Basic password is sent to the proxy without TLS. MTProxy cannot be used with WSS and `auto`. The selected profile stores the network settings in its database; `--proxy none` stores no proxy.
 
-**`tg status`.** Shows the daemon’s state and active settings in five sections: vector index, transcription, history, Telegram and storage. It makes no Telegram request and works after login is lost. Use `tg daemon status` for machine-readable daemon state. Explicit `--format json|jsonl|toon` returns exit code 2.
+**Dashboard.** The vector, voice, history, Telegram and storage sections come from local Daemon state and are available after a lost login. See [output and errors](errors.md) for formats.
 
 **Scheduled history.** In `tg daemon status`, read `background_sync.enabled`, the Daemon's local `window.start` and `window.end`, and `state` (`disabled`, `waiting_window`, `waiting_interval`, `running`). Use `next_run_at` for the next scheduled run, `current_chat_id` for the active chat when one has been picked, and `last_run_at`, `last_result` and `last_chat_id` for the previous run. Read `last_chat_id` with `last_result`: a skipped run can leave the previous chat ID in place. Waiting for the schedule does not count as activity for `--idle-timeout`. See [history and scheduling](history.md#deep-history-load) for settings and cancellation.
 
@@ -30,8 +30,6 @@ tg auth status                     # whether the account is logged in and who it
 **Status and failures.** `daemon status` shows `connection`, the selected `transport`, the current `active_transport`, the count `transport_switches`, `dc` and the proxy address without the secret. When the client is recreated, a request to Telegram gets code 10 `offline`; a write that was already admitted gets 30 seconds to finish, then its context is canceled, and the Daemon does not retry it itself. On a connection drop, a request to Telegram waits up to 15 seconds and may return code 10 `offline`; local operations remain available.
 
 `daemon start --foreground` keeps the Daemon in the terminal. `--idle-timeout 30m` stops it when idle; by default it runs until `daemon stop`. Your own keys instead of the preset: `TG_API_ID` and `TG_API_HASH` (cannot be combined with `--client`).
-
-Exit code 3: the Daemon is not running, see "Start the Daemon" in `SKILL.md`. Exit code 4: the login is missing or lost, or the expected-account check failed. Check `auth status` and `--expect-user`; if the login is lost, ask the human to run `! tg auth login`.
 
 ## Start at login (macOS)
 

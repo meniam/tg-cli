@@ -34,7 +34,7 @@ After the user confirms the chat, the file and the caption, send once, with a ke
 tg message send-media @release_team --as document --file /path/to/files/report.pdf --caption "Report" --idempotency-key <fresh-key>
 ```
 
-Use one fresh `--idempotency-key` per intended delivery (`<fresh-key>` is a placeholder: replace it with a new value) and reuse it only to retry that same delivery.
+Replace `<fresh-key>` with a new key for the intended delivery. See [write recovery](../references/safety.md#write-recovery).
 
 Other shapes are alternatives, not a sequence. Each block below is a preview and sends nothing. To send one, get the user's confirmation, remove `--dry-run` and keep the same `--idempotency-key` that the preview showed. Album of photos (2 to 10 files of one type, caption on the first):
 
@@ -64,7 +64,7 @@ tg message send-media @release_team --as video --file /path/to/files/clip.mp4 --
 
 - Always run the exact call with `--dry-run` first: it checks the chat, `write`, roots, type, size and caption, and uploads nothing.
 - Exit code 2 with the hint `--as document`: repeat with it, do not change the file. A path outside the roots is also exit code 2.
-- Timeout of 600 seconds: the outcome is unknown. Before retrying, compare `message history` by caption, type and time. Do not blindly retry an album after an unclear failure.
+- For a timeout or failed write, follow [write recovery](../references/safety.md#write-recovery).
 - `FLOOD_WAIT` during upload means nothing has been sent yet.
 
 ## Verify

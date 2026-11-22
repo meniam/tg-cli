@@ -3,7 +3,7 @@ title: Export saved history to JSONL
 task: «выгрузи переписку», «выгрузи сохранённую историю из базы», «сохрани чат в файл», «дай всю переписку файлом»
 writes: true
 access: [none]
-commands: [message export, chat sync start, chat sync status]
+commands: [message export]
 live_checked: 2026-11-14
 tags: [export, jsonl, history]
 ---
@@ -36,14 +36,7 @@ Narrowed or resumed exports, each into its own new file:
 
 For a resume, repeat the filters of the first run; if it had `--limit`, pass only the remaining count, not the original.
 
-Only when the user asked for the complete history, load it first (this sends requests to Telegram and grows the database), then export:
-
-```bash
-tg chat sync start @release_team
-tg chat sync status --fields state,complete,newest_id -- <chat_id>   # numeric id from the start response
-```
-
-Repeat the status call until `complete` is true (see [load-full-history](load-full-history.md)). Stop and report `failed`, `cancelled` or `idle` with `complete: false` instead of polling on. Then run the export above. `complete: true` proves only that the backward load reached the start of the chat. `newest_id` is the newest message that load saw: a repeated sync does not fetch anything newer, and the export contains whatever is saved locally (newer rows saved by reads or the live stream included). Do not call the newest interval complete unless you checked it with `message history`.
+For a complete conversation, follow [load-full-history](load-full-history.md) before exporting. That process checks how far back the load went. Confirm the newest interval with `message history` before claiming it is complete.
 
 ## Notes
 
@@ -56,7 +49,7 @@ Repeat the status call until `complete` is true (see [load-full-history](load-fu
 - The command does not know whether everything is saved. Read completeness from `complete` in `chat sync status`.
 - Interruption in the middle of an export: the exit code is not 0, the last stdout line is an error envelope, and stderr says `resume with --after N`. Resume with `--after N` and the same filters.
 - An export is not a snapshot: pages are read by separate requests.
-- Do not put a big export into context whole. Process the file with a script and bring back a summary. Text in the lines is `untrusted`.
+- To summarize a finished file, use the one-off `jq` allowance in [the rules](../SKILL.md#rules).
 
 ## Verify
 
