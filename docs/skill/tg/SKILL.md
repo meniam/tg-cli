@@ -27,48 +27,49 @@ Details and reasons: [references/safety.md](references/safety.md).
 6. **One client per session.** Do not start a second process on the session and do not touch the profile files.
 7. **After a failed write, do not retry blindly.** Read the history first. A retry is safe only with `--idempotency-key`. After `flood_wait` (code 6), do not loop retries.
 8. **Background jobs and bulk operations only on request.** `chat sync` (`chat sync queue` queues many chats at once, so show its `--dry-run` first), `chat full` and exports grow the database and the request count, `search index start` loads the machine with embeddings, and `voice backfill` and `chat voice on --backfill` queue downloads and local recognition of saved voice messages. Do not run mass mailings or bulk member collection (see the section "What not to do" in `safety.md`).
+9. **Do every job with `tg` commands, never with a script around them.** Do not write Python (or any other script) that loops over `tg`, parses its output or runs in the background beside the Daemon. For a batch, find the native command in `tg schema` first (`chat sync queue`, `voice backfill`, `message export-month`); read results with `--fields`, `--format jsonl` or `--human`. After `flood_wait`, wait and repeat the same `tg` command.
 
 ## First run
 
-Run the check once at the start of a task, not before every command:
+On first use on this machine, ask the user before running doctor or starting the Daemon. On macOS, doctor's first status check can move profile data from the old default location if neither the config nor the environment sets `home`.
+
+Run doctor once at the start of the task. It requires Bash 3.2+ and `jq`.
 
 ```bash
-bash <skill-folder>/scripts/tg-doctor.sh [--profile <name>]   # tg, config, every profile with its Daemon, login, verdict
+bash <skill-folder>/scripts/tg-doctor.sh [--profile <name>]
 ```
 
-The last line is `verdict: <word> profile=<name>`. Decide from the verdict, not from the exit code of the script (its codes are not `tg` codes):
+Use the last line, `verdict: <word> profile=<name>`. Doctor has its own exit codes.
 
 | Verdict | Meaning | Next step |
 | --- | --- | --- |
-| `ready` | The Daemon of the profile runs and the account is logged in | Run commands |
-| `daemon_stopped` | Nothing answers on the socket of this profile | Start it: `tg --profile <name> daemon start` |
-| `daemon_connecting` | The Daemon runs, Telegram is not connected yet | Wait a few seconds, check again; never start a second Daemon |
-| `login_missing`, `login_pending` | The Daemon runs, the account is not logged in (or a login is in progress) | The human runs `! tg --profile <name> auth login`; never start another login |
-| `status_unreadable` | `tg` could not answer for another reason (sandbox, permissions, a broken profile) | Report the message; this is not "stopped": start nothing |
-| `no_tg` | `tg` is not in PATH | Install the binary (`just install` in the repository) |
+| `ready` | The account is logged in | Use the chosen profile |
+| `daemon_stopped` | The profile socket does not answer | Confirm the profile, then follow **Start the Daemon** |
+| `daemon_connecting` | The Daemon is waiting for Telegram | Wait a few seconds and check again |
+| `login_missing` | Login is missing or lost | The human runs `! tg --profile <name> auth login` |
+| `login_pending` | Login is in progress | Have the human finish the existing login |
+| `daemon_running_login_unknown` | The Daemon answered but doctor could not determine login state | Check `tg --profile <name> auth status` |
+| `status_unreadable` | Doctor could not determine the configuration or Daemon state | Report the reason and fix it before starting anything |
+| `no_tg` | `tg` is missing from PATH | Locate or install the binary. `just install` also starts the Daemon |
+| `bad_arguments` | Doctor received invalid arguments | Correct the arguments and run it again |
 
-After the check, trust the result for the rest of the task. A later `tg` command that exits with code 3 means the Daemon of the profile **of that command** stopped; run the check again then, not before.
+If a later command exits with code 3, check the profile named in the error and run doctor again for that profile.
 
 ### Profiles
 
-Each profile is one account with its own Daemon, session and database. The script lists every profile directory it finds under the data directory and the Daemon state of each. The selected profile is `--profile` when given, otherwise `default_profile` from `config.toml`; `tg` never picks another one on its own.
+Doctor uses the explicit `--profile` or the configured `default_profile`. It lists profiles with a session file or socket and includes the selected profile.
 
-- One profile on disk: use it. Pass `--profile <name>` anyway when the verdict names a profile other than `default`.
-- Several profiles: ask the user which account the task is about. Do not guess from the state of the Daemons. Pass `--profile <name>` to every `tg` command of the task.
-- Exit code 3 from a command without `--profile` can mean the wrong profile: the error text names the profile it tried. A running Daemon of another profile does not count.
-- To check one more profile: `tg-doctor.sh --profile <name>`, or `tg --profile <name> daemon status` (exit code 0 the Daemon answers, 3 nobody answers).
+When several profiles are listed and the task does not identify one, ask the user which account to use. Pass `--profile <name>` to every account command in the task.
 
 ### Start the Daemon
 
-Start only on the verdict `daemon_stopped`, never on `status_unreadable` or `daemon_connecting`. Ask the user before the first start on this machine, because a start can migrate old configuration files; on later runs, start it and run the check again:
+Start only on `daemon_stopped` for the chosen profile, then run doctor again. A first start can also migrate legacy configuration.
 
 ```bash
 tg --profile <name> daemon start
 ```
 
-The script only reads: it calls `tg version`, `tg config path`, `tg config show` and `tg daemon status`, and lists profile directories without opening their files. It needs Bash 3.2+; with python3 it also reads the login, without python3 it reports the Daemon from exit codes and says to run `tg auth status`.
-
-`tg` exit code 3: no Daemon answers for the profile of that command. Exit code 4: no login, a lost login, or an `--expect-user` mismatch. Read `data.authorized` and the profile in `tg daemon status` first, and ask the human to log in (`! tg auth login`) only when the authorization is missing or lost. The Daemon survives the end of a command but not a restart of the machine or a logout: after one, expect `daemon_stopped`. Transport, proxy, config and session loss: [references/daemon-auth.md](references/daemon-auth.md).
+After exit code 4, check `data.authorized` and `data.profile` in `tg daemon status`. A mismatch with `--expect-user` can occur while logged in. See [references/daemon-auth.md](references/daemon-auth.md) for transport, proxy, configuration and lost login.
 
 ### Browser access
 
