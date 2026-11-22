@@ -25,7 +25,7 @@ For every command, `tg schema` gives a `safety` field: `read`, `local_write` or 
 
 ## Only the owner grants access permission
 
-Access policy is stored as protected `access.*` settings in the profile database. Only the owner who enters the passphrase may change them. Do not ask for the passphrase or for ids in `access.allow` or `access.block`; ask the owner to make the required change. `tg settings list` hides those ids.
+Access policy is stored in the profile database. See [Profile settings](settings.md#owner-access-in-a-terminal) for masked reads, owner-only changes and passphrase recovery.
 
 - `access.write`: you may write to the chat. No permitted `access.write` entry: writing is disabled everywhere, code 9 `write_disabled`.
 - `admin`: moderation and chat editing (`chat ban`, `chat kick`, `chat set` and similar).
