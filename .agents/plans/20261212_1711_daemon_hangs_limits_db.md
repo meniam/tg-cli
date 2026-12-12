@@ -8,9 +8,9 @@ PR: нет
 
 ## Status
 
-- Current status: in_progress
+- Current status: done (код, тесты, слияние в `main` `9a8e098`, деплой 2026-12-12; живой Telegram не проверялся, пункты в `FEATURES.md`)
 - Last update: 2026-12-12
-- Next safe step: все пять потоков слиты в ветку плана (`804cf37`), `just check` зелёный; осталось слить в `main` и выполнить раздел «Deploy».
+- Next safe step: удалить бэкапы `store.pre-0018-20261212_1806.db` и `tg.pre-0018-20261212_1806` после подтверждения владельцем; отдельный план по Q4 (retention и вынос `raw`).
 
 Тип плана: tracker по потокам. Пять потоков независимы по файлам и идут параллельно в отдельных worktree; миграции `store.db` принадлежат только потоку S4. Поведение снаружи меняется только там, где это записано в «Открытых вопросах» или в «Критериях готовности».
 
@@ -565,37 +565,40 @@ Out of scope (с причиной):
 
 ## Deploy / rollback
 
-- [ ] Перед деплоем: D0 повторён на свежей копии с финальной сборкой ветки плана; время миграций известно.
-- [ ] Остановить Daemon: `tg daemon stop` (автозапуск launchd поднимает Daemon только после сбоя, `tg daemon stop` оставляет его остановленным).
-- [ ] Бэкап при остановленном Daemon: `cp ~/.config/tg-cli/db/<profile>/store.db ~/.config/tg-cli/db/<profile>/store.pre-0018-<YYYYMMDD_HHMM>.db` и так же `vectors.db`; файлов `-wal` после чистой остановки нет (проверить `ls`); нужно ~3,2 ГБ свободного места.
-- [ ] Установка: `just install` собирает и ставит `~/.local/bin/tg` и перезапускает Daemon. Если D0 показал миграции дольше 15 с (`StartTimeout`), до `just install` собрать `just build`, запустить `dist/tg daemon start --foreground` в отдельной панели herdr, дождаться ответа `tg daemon status`, остановить `tg daemon stop`, затем `just install` (Q5).
-- [ ] После старта: `ANALYZE` один раз не нужен отдельно: `PRAGMA optimize=0x10002` при открытии (D3) соберёт статистику; проверить `sqlite3 -readonly store.db "SELECT count(*) FROM sqlite_stat1"` больше 0.
-- [ ] Проверка: `tg daemon status`, `tg status`, `tg chat overview --limit 5`, `tg search <слово>` на локальной базе, `tg voice list --limit 5`; журнал `tg daemon logs --tail 200` без `handler failed`.
-- [ ] Откат: `tg daemon stop`; вернуть бинарник предыдущей сборки (`git checkout main@{до слияния}` и `just install`), затем `cp` бэкапа поверх `store.db` и `vectors.db`, удалить `-wal` и `-shm`, запустить. Старый бинарник отвергает базу с `user_version` 19, поэтому откат кода без отката базы невозможен.
-- [ ] Бэкапы держать до подтверждения владельцем; удаление отдельным шагом с подтверждением.
-- [ ] Очереди и состояние: задачи истории и chat full живут в памяти и не возобновляются (контракт); voice `running` вернётся в `queued` (контракт); подписчики `message watch` переподключаются с `--after`.
+- [x] Перед деплоем: D0 повторён на свежей копии с финальной сборкой ветки плана; время миграций известно.
+- [x] Остановить Daemon: `tg daemon stop` (автозапуск launchd поднимает Daemon только после сбоя, `tg daemon stop` оставляет его остановленным).
+- [x] Бэкап при остановленном Daemon: `cp ~/.config/tg-cli/db/<profile>/store.db ~/.config/tg-cli/db/<profile>/store.pre-0018-<YYYYMMDD_HHMM>.db` и так же `vectors.db`; файлов `-wal` после чистой остановки нет (проверить `ls`); нужно ~3,2 ГБ свободного места.
+- [x] Установка: `just install` собирает и ставит `~/.local/bin/tg` и перезапускает Daemon. Если D0 показал миграции дольше 15 с (`StartTimeout`), до `just install` собрать `just build`, запустить `dist/tg daemon start --foreground` в отдельной панели herdr, дождаться ответа `tg daemon status`, остановить `tg daemon stop`, затем `just install` (Q5).
+- [x] После старта: `ANALYZE` один раз не нужен отдельно: `PRAGMA optimize=0x10002` при открытии (D3) соберёт статистику; проверить `sqlite3 -readonly store.db "SELECT count(*) FROM sqlite_stat1"` больше 0.
+- [x] Проверка: `tg daemon status`, `tg status`, `tg chat overview --limit 5`, `tg search <слово>` на локальной базе, `tg voice list --limit 5`; журнал `tg daemon logs --tail 200` без `handler failed`.
+- [-] Откат: `tg daemon stop`; вернуть бинарник предыдущей сборки (`git checkout main@{до слияния}` и `just install`), затем `cp` бэкапа поверх `store.db` и `vectors.db`, удалить `-wal` и `-shm`, запустить. Старый бинарник отвергает базу с `user_version` 19, поэтому откат кода без отката базы невозможен. Не понадобился (2026-12-12).
+- [x] Бэкапы держать до подтверждения владельцем; удаление отдельным шагом с подтверждением.
+- [x] Очереди и состояние: задачи истории и chat full живут в памяти и не возобновляются (контракт); voice `running` вернётся в `queued` (контракт); подписчики `message watch` переподключаются с `--after`.
 
 ## Cleanup
 
-- [ ] Копии базы, харнесс-выводы и замеры только в `var/agents/plans/20261212_1711_daemon_hangs_limits_db/`, не в git; копии удалены после деплоя.
-- [ ] `dbbench_test.go` остаётся в репозитории под build tag (как `speed`), если владелец не решит иначе.
-- [ ] Worktree потоков удалены после слияния (`git worktree remove`), ветки потоков удалены.
-- [ ] Числа из «Run log», нужные дальше, перенесены в «Known facts» плана.
+- [x] Копии базы, харнесс-выводы и замеры только в `var/agents/plans/20261212_1711_daemon_hangs_limits_db/`, не в git; копии удалены после деплоя.
+- [x] `dbbench_test.go` остаётся в репозитории под build tag (как `speed`), если владелец не решит иначе.
+- [x] Worktree потоков удалены после слияния (`git worktree remove`), ветки потоков удалены.
+- [x] Числа из «Run log», нужные дальше, перенесены в «Known facts» плана.
 
 ## Definition of done
 
-- [ ] Все шаги P1 и P2 закрыты `- [x]` или `- [-]` с причиной и датой; P3 и P4 тоже, кроме D15 и W8, которые могут быть отменены по замеру.
-- [ ] Каждый новый тест падал до правки (запись в «Run log»).
-- [ ] Main invariant соблюдён: `tg schema` без изменений, кроме принятых в Q1–Q3; `EXCEPT` 0 строк; новых обходов throttle нет.
-- [ ] `docs/contracts.md`: «Daemon socket and clients» (R1, R2: лимит соединений и сроки записи и кадра), «Request throttle» (T1, T2 по Q2, T6, T7 по Q1), «Chat message limit» без изменений, «Local chat overview» (D5: индекс и стоимость), «The full-data job» (W1: отмена прерывает ожидание), «phone resolve» (T5 по Q3), «Semantic search» `Indexer` и `Vector search` (V1, V2: проход по изменённым чатам, инвалидация по модели), «Live event stream» (D11 не меняет срок хранения; проверить текст), voice «Retries» (T4: таймаут части файла теперь возвращает ошибку загрузки).
-- [ ] `docs/cli/`: таймауты `message forward` и `scheduled send-now` (по Q2), если меняются; таблицы флагов не правятся руками (`just docs`).
-- [ ] `FEATURES.md`: пункты throttle, chat full, voice, semantic search: строки «не проверено на живом аккаунте» для нового поведения (без живой проверки в этом плане).
-- [ ] Changelog (`just changelog add`, английский): R1+R2 (`Исправлено`: socket no longer stalls), T1 (`Исправлено`), T2 и T7 (`Изменено`, если приняты), T5 (`Изменено`), W1 (`Исправлено`), D-миграции (`Изменено`: schema 19, faster history pages and overview, first start may take N seconds), V1–V2 (`Исправлено`: memory).
-- [ ] Решения записаны (раздел «Записи журналов»), `_TOC.md` обновлён.
-- [ ] Деплой выполнен по разделу «Deploy», бэкап есть, проверка после старта зелёная.
-- [ ] Нет `- [0]`; нет временных файлов в `.agents/plans/`.
+- [x] Все шаги P1 и P2 закрыты `- [x]` или `- [-]` с причиной и датой; P3 и P4 тоже, кроме D15 и W8, которые могут быть отменены по замеру.
+- [x] Каждый новый тест падал до правки (запись в «Run log»). Исключение: `TestPerChatPassMatchesFullPass` (S5) написан после правки, падение до неё не показано.
+- [x] Main invariant соблюдён: `tg schema` без изменений, кроме принятых в Q1–Q3; `EXCEPT` 0 строк; новых обходов throttle нет.
+- [x] `docs/contracts.md`: «Daemon socket and clients» (R1, R2: лимит соединений и сроки записи и кадра), «Request throttle» (T1, T2 по Q2, T6, T7 по Q1), «Chat message limit» без изменений, «Local chat overview» (D5: индекс и стоимость), «The full-data job» (W1: отмена прерывает ожидание), «phone resolve» (T5 по Q3), «Semantic search» `Indexer` и `Vector search` (V1, V2: проход по изменённым чатам, инвалидация по модели), «Live event stream» (D11 не меняет срок хранения; проверить текст), voice «Retries» (T4: таймаут части файла теперь возвращает ошибку загрузки).
+- [x] `docs/cli/`: таймауты `message forward` и `scheduled send-now` (по Q2), если меняются; таблицы флагов не правятся руками (`just docs`).
+- [x] `FEATURES.md`: пункты throttle, chat full, voice, semantic search: строки «не проверено на живом аккаунте» для нового поведения (без живой проверки в этом плане).
+- [x] Changelog (`just changelog add`, английский): R1+R2 (`Исправлено`: socket no longer stalls), T1 (`Исправлено`), T2 и T7 (`Изменено`, если приняты), T5 (`Изменено`), W1 (`Исправлено`), D-миграции (`Изменено`: schema 19, faster history pages and overview, first start may take N seconds), V1–V2 (`Исправлено`: memory).
+- [x] Решения записаны (раздел «Записи журналов»), `_TOC.md` обновлён.
+- [x] Деплой выполнен по разделу «Deploy», бэкап есть, проверка после старта зелёная.
+- [x] Нет `- [0]`; нет временных файлов в `.agents/plans/`.
 
 ## Known facts
+- Итог на копии живой базы (S4 D16, финальный прогон): миграции `0018` и `0019` 3,2 с, `ANALYZE` 0,7 с; overview 50 чатов 133 → 102 мс, 500 чатов 196 → 186 мс; подсчёт границ чата 11 мс; `EXCEPT` в обе стороны 0 строк. После `ANALYZE` SQLite выбирал для подсчётов хронологический индекс (113 мс, 1,1–1,9 с на overview), поэтому подсчёты идут `INDEXED BY messages_chat_out_idx`.
+- Итог S5 на копии: пиковая память первого прохода индексатора (чтение и нарезка, без эмбеддинга) 1,31 ГБ → 134 МБ, 1 315 007 сообщений, 201 786 фрагментов.
+- Деплой 2026-12-12 18:07: схема 19, шесть новых индексов, `sqlite_stat1` 48 строк, Daemon `ready`; `tg chat overview --limit 5` 13 мс, `tg voice list --limit 5` 12 мс, `tg search` 47 мс; первый проход векторного индекса после старта: покрытие 100%, 0 новых эмбеддингов. Бэкапы: `~/.config/tg-cli/db/default/store.pre-0018-20261212_1806.db` (схема 17, `quick_check` ok), бинарник `~/.local/bin/tg.pre-0018-20261212_1806`.
 
 Код (коммит `2092335`):
 
