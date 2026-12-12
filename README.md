@@ -337,10 +337,17 @@ Design notes (in Russian) and the reasons behind each choice live in [`FEATURES.
 | `just run <args>` | Run without building |
 | `just fmt` / `just vet` / `just test` | gofmt, `go vet`, `go test ./...` |
 | `just check` | Format check, vet and tests in a row. Run it before every commit |
+| `just security` | Check reachable Go vulnerabilities with govulncheck |
+| `just outdated` | List newer, deprecated and retracted modules without changing the project |
+| `just bench-baseline` / `just bench` | Record local benchmark medians, then check for regressions |
 | `just tidy` / `just clean` | Tidy `go.mod` and `go.sum` / remove `dist/` |
 | `just skill-check` / `just skill-install` | Check the agent skill against `tg schema` / install it into `~/.agents/skills/tg` |
 
 Tests run without Telegram. Do not run automated tests against a live account.
+
+The [dependency audit](.github/workflows/dependencies.yml) checks the module files and vulnerabilities on Mondays at 06:17 UTC, on pull requests that touch dependency checks or module files, and on manual runs. Available updates appear in the run summary. The workflow never changes dependencies.
+
+For a performance comparison, run `just bench-baseline` on the reference revision and `just bench` after the change on the same idle machine. Both use Python 3 and synthetic data. The baseline stays in `var/cache/bench/baseline.json`. The check fails when median time rises by more than 30% or median bytes allocated per operation exceed 120% of the baseline plus 1 KiB. Repeat a failed run to rule out background load.
 
 ## License
 

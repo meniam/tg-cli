@@ -98,3 +98,4 @@ Index of `.agents/decisions/`. Rules: `decisions.md`.
 - 2026-12-12 - [Длительные таймауты методов хранятся в одном реестре](20261212_2323_long_method_timeouts_live_in_one_registry.md)
 - 2026-12-12 - [Частичный список сохраняет ошибки в каждом формате](20261212_2323_partial_list_output_keeps_its_errors.md)
 - 2026-12-12 - [Установка voice удерживает блокировку каталога](20261212_2323_voice_install_holds_a_root_lock.md)
+- 2026-12-13 - [Веб-интерфейс использует частичные индексы истории](20261213_0052_web_history_uses_partial_indexes.md)

@@ -1,0 +1,7 @@
+    Saves median time and bytes allocated per operation on this machine.
+
+  What runs
+    1. Run five samples of each storage and search benchmark.
+    2. Replace var/cache/bench/baseline.json after a successful run.
+
+    Use a quiet machine. Run just bench after the change.

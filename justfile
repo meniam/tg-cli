@@ -115,6 +115,46 @@ check help="":
     go vet ./...
     go test ./...
 
+# Check reachable vulnerabilities against the Go vulnerability database
+[group('checks')]
+[arg("help", long="help", short="h", value="1")]
+security help="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z "{{ help }}" ]] || exec bash bin/lib/recipe-help.sh security
+    go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+# List available Go dependency updates without modifying the module
+[group('checks')]
+[arg("help", long="help", short="h", value="1")]
+outdated help="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z "{{ help }}" ]] || exec bash bin/lib/recipe-help.sh outdated
+    temp="$(mktemp -d)"
+    trap 'rm -f "$temp/go.mod" "$temp/go.sum" "$temp/list"; rmdir "$temp"' EXIT
+    cp go.mod go.sum "$temp/"
+    go list -mod=readonly -modfile="$temp/go.mod" -m -u -retracted all > "$temp/list"
+    awk '/\[|deprecated|retracted/ {print; found=1} END {if (!found) print "No module updates found."}' "$temp/list"
+
+# Compare local benchmarks with a saved baseline
+[group('checks')]
+[arg("help", long="help", short="h", value="1")]
+bench help="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z "{{ help }}" ]] || exec bash bin/lib/recipe-help.sh bench
+    python3 bin/bench.py
+
+# Record a fresh benchmark baseline on this machine
+[group('checks')]
+[arg("help", long="help", short="h", value="1")]
+bench-baseline help="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z "{{ help }}" ]] || exec bash bin/lib/recipe-help.sh bench-baseline
+    python3 bin/bench.py --save
+
 # Rebuild generated CLI documentation tables
 [group('maintenance')]
 [arg("help", long="help", short="h", value="1")]

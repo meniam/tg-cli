@@ -1,0 +1,6 @@
+    Checks reachable Go symbols against the Go vulnerability database.
+
+  What runs
+    1. Run govulncheck v1.11.0 on all packages.
+
+    Requires network access. A finding or a failed scan exits nonzero.
