@@ -24,6 +24,7 @@ const state = {
   folder: 0,
   chat: "",
   chatTitle: "",
+  chatType: "",
   topic: 0,
   rows: [],
   cursor: "",
@@ -153,6 +154,7 @@ function resetConversation(chat) {
   state.version++;
   state.chat = chat;
   state.chatTitle = "";
+  state.chatType = overviewOf(chat)?.type || "";
   state.topic = 0;
   state.rows = [];
   state.cursor = "";
@@ -270,6 +272,7 @@ async function loadChatInfo() {
   if (version !== state.version || chat !== state.chat) return;
   byID("chat-title").textContent = info.title || chat;
   state.chatTitle = info.title || chat;
+  state.chatType = info.type || "";
   byID("chat-avatar").textContent = initials(state.chatTitle);
   const topics = byID("topics");
   if (info.topics?.length) {
@@ -533,14 +536,15 @@ function events() {
       await reloadAround(feed.firstVisibleID());
       return;
     }
-    if (String(update.chat_id) !== state.chat) return;
     const data = update.data || {};
     if (update.type === "message.delete") {
+      if (update.chat_id != null ? String(update.chat_id) !== state.chat : !["user", "bot", "group"].includes(state.chatType)) return;
       const ids = data.ids || [];
       state.rows = state.rows.filter((row) => !ids.includes(row.id));
       feed.removeCards(ids);
       return;
     }
+    if (String(update.chat_id) !== state.chat) return;
     if (update.type === "reaction") {
       const row = state.rows.find((item) => item.id === data.message_id);
       if (!row) return;
