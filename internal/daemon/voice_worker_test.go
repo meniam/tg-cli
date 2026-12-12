@@ -147,7 +147,7 @@ func (e *voiceFakeEngine) setMissing(m ...string) {
 	e.mu.Unlock()
 }
 
-func (e *voiceFakeEngine) Convert(_ context.Context, ffmpeg, in, out string, timeout time.Duration) error {
+func (e *voiceFakeEngine) Convert(_ context.Context, ffmpeg, in, out string, timeout time.Duration, _ int64) error {
 	e.mu.Lock()
 	e.calls = append(e.calls, "convert")
 	e.ffmpeg = ffmpeg
