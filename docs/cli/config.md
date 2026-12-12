@@ -19,6 +19,8 @@ described in [overview.md](overview.md#profiles-and-the-data-directory). The
 `home` setting and `[files]` keep their meaning for the other files of the
 profile and for the database file name. `home` may be the database root;
 when the old and current database paths identify the same file, no move occurs.
+The names `vectors.db` and its `-wal`, `-shm` and `-journal` sidecars are
+reserved, as are the database name with those sidecar suffixes.
 
 ### tg config path
 

@@ -302,6 +302,9 @@ func validateProfile(name string, p Profile) (*netconf.Proxy, error) {
 	return proxy, nil
 }
 
+// VectorsFileName names the profile semantic index.
+const VectorsFileName = "vectors.db"
+
 func (f Files) validate() error {
 	names := []string{f.Database, f.Session, f.Log, f.Deletions, f.Access}
 	reserved := map[string]bool{
@@ -310,7 +313,8 @@ func (f Files) validate() error {
 		// The database directory next to the configuration file: the record of
 		// the data directory and the database lock are service files there.
 		"data-dir": true, "db.lock": true,
-		f.Database + "-wal": true, f.Database + "-shm": true, f.Log + ".1": true, f.Log + ".2": true, f.Log + ".3": true,
+		VectorsFileName: true, VectorsFileName + "-wal": true, VectorsFileName + "-shm": true, VectorsFileName + "-journal": true,
+		f.Database + "-wal": true, f.Database + "-shm": true, f.Database + "-journal": true, f.Log + ".1": true, f.Log + ".2": true, f.Log + ".3": true,
 	}
 	// The temporary copy of a move is .<name>.move-<pid>.tmp, and a file name
 	// cannot start with a dot, so no configured name can be mistaken for one.
