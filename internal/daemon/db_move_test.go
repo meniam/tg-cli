@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -437,4 +438,47 @@ func TestMoveLegacyDatabaseKeepsADatabaseInUse(t *testing.T) {
 		t.Fatalf("the old database changed: %v", readErr)
 	}
 	checkGone(t, p.Database, "the new database")
+}
+
+func TestMoveWithEqualDirectoriesKeepsDatabase(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("symlink=%t", symlink), func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "store.db")
+			p := Paths{Dir: root, DatabaseDir: root, Database: path, LegacyDatabase: path}
+			if err := os.MkdirAll(filepath.Dir(p.Database), 0700); err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(p.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetAccountState(context.Background(), stateKey, json.RawMessage(`123`)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if symlink {
+				link := filepath.Join(root, "alias")
+				if err := os.Symlink(filepath.Dir(p.Database), link); err != nil {
+					t.Fatal(err)
+				}
+				p.LegacyDatabase = filepath.Join(link, filepath.Base(p.Database))
+			}
+			moved, err := MoveLegacyDatabase(p)
+			if err != nil || moved {
+				t.Fatalf("moved=%v err=%v", moved, err)
+			}
+			db, err = store.Open(p.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			value, found, err := db.GetAccountState(context.Background(), stateKey)
+			if err != nil || !found || string(value) != "123" {
+				t.Fatalf("value=%s found=%v err=%v", value, found, err)
+			}
+		})
+	}
 }
