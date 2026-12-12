@@ -83,3 +83,4 @@ Index of `.agents/decisions/`. Rules: `decisions.md`.
 - 2026-11-24 — [Удалённый аккаунт автора помечается полем sender.deleted, а не выдуманным именем](20261124_0039_deleted_account_is_marked_by_sender_deleted.md)
 - 2026-11-24 — [Признак deleted у человека берётся из сохранённого объекта Telegram в одном месте, upsertPeopleTx](20261124_0050_deleted_flag_of_people_comes_from_the_stored_object.md)
 - 2026-12-12 — [Отмена chat full прерывает ожидание FLOOD_WAIT](20261212_1721_chat_full_cancel_interrupts_flood_wait.md)
+- 2026-12-12 — [Дроссель считает сообщения пакета и пропускает готовые запросы других чатов](20261212_1732_throttle_counts_batch_messages_and_bypasses_peer_waits.md)

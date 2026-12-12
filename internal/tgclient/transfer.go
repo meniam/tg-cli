@@ -76,27 +76,50 @@ func (f fileInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.D
 	if req, ok := input.(*tg.UploadGetFileRequest); ok && (req.Limit <= 0 || req.Limit > 1<<20) {
 		return rpc.NewError(rpc.CodeTelegram, "invalid Telegram file hash window")
 	}
+	var retries int
+	var timeouts int
+	var waited time.Duration
 	for {
 		err := f.next.Invoke(ctx, input, output)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if tgerr.Is(err, tg.ErrTimeout, "TIMEOUT") {
+			timeouts++
+			if timeouts >= 3 {
+				// Do not retain TIMEOUT as a cause: gotd's downloader would
+				// recognize it and start another retry loop.
+				return rpc.NewError(rpc.CodeTelegram, "file part timed out")
+			}
+			if err := waitFileRetry(ctx, time.Duration(timeouts)*time.Second); err != nil {
+				return err
+			}
+			continue
+		}
+		timeouts = 0
 		delay, flood := tgerr.AsFloodWait(err)
 		if !flood {
 			return err
 		}
-		if f.autoWait == 0 || delay > f.autoWait {
+		if f.autoWait == 0 || delay > f.autoWait || retries >= 5 || delay > 2*f.autoWait-waited {
 			return mapError(err)
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return ctx.Err()
+		retries++
+		waited += delay
+		if err := waitFileRetry(ctx, delay); err != nil {
+			return err
 		}
+	}
+}
+
+func waitFileRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

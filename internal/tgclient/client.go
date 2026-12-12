@@ -107,6 +107,7 @@ func NewWithNetwork(cfg Config) (*Client, error) {
 	}
 	options.Middlewares = []telegram.Middleware{c.connectionMiddleware()}
 	if cfg.Throttle != nil {
+		options.OnTransfer = authorizationTransfer(cfg.Throttle)
 		options.Middlewares = append(options.Middlewares, throttleMiddleware(cfg.Throttle))
 	}
 	c.tg = telegram.NewClient(cfg.AppID, cfg.AppHash, options)

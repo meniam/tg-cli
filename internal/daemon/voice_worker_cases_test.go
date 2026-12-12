@@ -74,8 +74,16 @@ func TestVoiceWorkerCleansUpOnEveryOutcome(t *testing.T) {
 // TestVoiceWorkerRetriesNetworkFailuresWithPauses: three retries after 10, 60
 // and 300 seconds on the clock the worker owns, then the job fails.
 func TestVoiceWorkerRetriesNetworkFailuresWithPauses(t *testing.T) {
+	testVoiceWorkerDownloadRetries(t, rpc.NewError(rpc.CodeTelegram, "telegram request failed: network error"))
+}
+
+func TestVoiceWorkerRetriesFilePartTimeoutWithPauses(t *testing.T) {
+	testVoiceWorkerDownloadRetries(t, rpc.NewError(rpc.CodeTelegram, "file part timed out"))
+}
+
+func testVoiceWorkerDownloadRetries(t *testing.T, netErr error) {
+	t.Helper()
 	f := newVoiceFixture(t, voiceTestConfig())
-	netErr := &rpc.Error{Code: rpc.CodeTelegram, Message: "telegram request failed: network error"}
 	f.tg.downloadErrs = []error{netErr, netErr, netErr, netErr, netErr}
 	f.seed(1001, 7, store.VoiceKindVoice, 2048, 12)
 	f.queue(1001, 7, store.VoiceKindVoice, store.VoiceSourceIncoming, store.VoicePriorityIncoming)
@@ -126,6 +134,7 @@ func TestVoiceNetworkError(t *testing.T) {
 		want bool
 	}{
 		"client network error": {&rpc.Error{Code: rpc.CodeTelegram, Message: "telegram request failed: network error"}, true},
+		"file part timeout":    {rpc.NewError(rpc.CodeTelegram, "file part timed out"), true},
 		"client timeout":       {fmt.Errorf("wrapped: %w", timeout), true},
 		"flood wait":           {&rpc.Error{Code: rpc.CodeFloodWait, Message: "FLOOD_WAIT"}, true},
 		"a net error hidden in the cause is not unwrapped": {&rpc.Error{Code: rpc.CodeTelegram, Message: "x", Cause: timeoutNetError{}}, false},
