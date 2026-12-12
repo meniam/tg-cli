@@ -512,7 +512,7 @@ func messageLastIndexes(messages []Message, strict bool) (map[[2]int64]int, erro
 	return last, nil
 }
 
-func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64) error {
+func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64, requestedAt ...int64) error {
 	const insertNew = `INSERT INTO messages (` + messageColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO NOTHING`
 	newStmt, err := tx.PrepareContext(ctx, insertNew)
 	if err != nil {
@@ -542,6 +542,9 @@ func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last 
 		old, err := scanMessage(tx.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE chat_id=? AND id=?`, incoming.ChatID, incoming.ID))
 		if err != nil {
 			return fmt.Errorf("read message %d/%d: %w", incoming.ChatID, incoming.ID, err)
+		}
+		if len(requestedAt) > 0 && requestedAt[0] > 0 && old.DeletedAt != nil && *old.DeletedAt >= requestedAt[0] {
+			continue
 		}
 		if old.Text != incoming.Text {
 			var version int

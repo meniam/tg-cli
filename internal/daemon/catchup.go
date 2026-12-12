@@ -86,6 +86,7 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 			m.finish(task, rpc.HistorySyncFailed, rpc.CodeNotFound, rpc.ErrChatNotFound().Message)
 			return
 		}
+		gap.RequestedAt = time.Now().Unix()
 		page, err := client.HistoryPage(ctx, task.ref, offset)
 		if err != nil {
 			fail(err)

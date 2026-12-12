@@ -115,7 +115,7 @@ func (db *DB) SaveHistoryPage(ctx context.Context, chatID int64, messages []Mess
 	}
 	now := db.now().Unix()
 	if len(messages) > 0 {
-		if err := upsertMessagesTx(ctx, tx, messages, last, now); err != nil {
+		if err := upsertMessagesTx(ctx, tx, messages, last, now, gapPass.RequestedAt); err != nil {
 			return SyncProgress{}, err
 		}
 	}
@@ -256,10 +256,11 @@ func (db *DB) MarkHistoryLimitReached(ctx context.Context, chatID int64) (SyncPr
 // pass from an ordinary history page; Start is its initial offset, Top is its
 // highest covered ID, and Narrow marks the last page of a limited pass.
 type GapPass struct {
-	Active bool
-	Start  int
-	Top    int
-	Narrow bool
+	RequestedAt int64
+	Active      bool
+	Start       int
+	Top         int
+	Narrow      bool
 }
 
 // SaveCatchupPage stores messages and people without changing history coverage.
@@ -273,6 +274,7 @@ type CatchupGap struct {
 	ExpectedFrom, ExpectedTo *int
 	GapTo                    int
 	AliveAt                  int64
+	RequestedAt              int64
 	Finished                 bool
 	Changed                  bool
 }
@@ -306,7 +308,11 @@ func (db *DB) saveCatchupPage(ctx context.Context, chatID int64, messages []Mess
 	defer tx.Rollback()
 	now := db.now().Unix()
 	if len(messages) > 0 {
-		if err := upsertMessagesTx(ctx, tx, messages, last, now); err != nil {
+		var requestedAt int64
+		if gap != nil {
+			requestedAt = gap.RequestedAt
+		}
+		if err := upsertMessagesTx(ctx, tx, messages, last, now, requestedAt); err != nil {
 			return err
 		}
 	}
