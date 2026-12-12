@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -73,8 +74,16 @@ func TestVoiceWorkerCleansUpOnEveryOutcome(t *testing.T) {
 // TestVoiceWorkerRetriesNetworkFailuresWithPauses: three retries after 10, 60
 // and 300 seconds on the clock the worker owns, then the job fails.
 func TestVoiceWorkerRetriesNetworkFailuresWithPauses(t *testing.T) {
+	testVoiceWorkerDownloadRetries(t, rpc.NewError(rpc.CodeTelegram, "telegram request failed: network error"))
+}
+
+func TestVoiceWorkerRetriesFilePartTimeoutWithPauses(t *testing.T) {
+	testVoiceWorkerDownloadRetries(t, rpc.NewError(rpc.CodeTelegram, "file part timed out"))
+}
+
+func testVoiceWorkerDownloadRetries(t *testing.T, netErr error) {
+	t.Helper()
 	f := newVoiceFixture(t, voiceTestConfig())
-	netErr := &rpc.Error{Code: rpc.CodeTelegram, Message: "telegram request failed: network error"}
 	f.tg.downloadErrs = []error{netErr, netErr, netErr, netErr, netErr}
 	f.seed(1001, 7, store.VoiceKindVoice, 2048, 12)
 	f.queue(1001, 7, store.VoiceKindVoice, store.VoiceSourceIncoming, store.VoicePriorityIncoming)
@@ -125,6 +134,7 @@ func TestVoiceNetworkError(t *testing.T) {
 		want bool
 	}{
 		"client network error": {&rpc.Error{Code: rpc.CodeTelegram, Message: "telegram request failed: network error"}, true},
+		"file part timeout":    {rpc.NewError(rpc.CodeTelegram, "file part timed out"), true},
 		"client timeout":       {fmt.Errorf("wrapped: %w", timeout), true},
 		"flood wait":           {&rpc.Error{Code: rpc.CodeFloodWait, Message: "FLOOD_WAIT"}, true},
 		"a net error hidden in the cause is not unwrapped": {&rpc.Error{Code: rpc.CodeTelegram, Message: "x", Cause: timeoutNetError{}}, false},
@@ -882,4 +892,38 @@ func TestVoiceWorkerConfigDefaults(t *testing.T) {
 	if got := set.withDefaults(); got.FFmpeg != "/x/ffmpeg" || got.MaxVoiceMB != 1 || got.Threads != 16 || got.Pause != time.Second {
 		t.Fatalf("withDefaults changed set values: %+v", got)
 	}
+}
+
+func TestUsageReadErrorPausesAutomaticQueue(t *testing.T) {
+	f := newVoiceFixture(t, voiceTestConfig())
+	f.seed(1001, 7, store.VoiceKindVoice, 2048, 12)
+	f.queue(1001, 7, store.VoiceKindVoice, store.VoiceSourceIncoming, store.VoicePriorityIncoming)
+	f.w.recover(f.root)
+	db, err := sql.Open("sqlite", filepath.Join(f.dir, "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("DROP TABLE voice_usage"); err != nil {
+		t.Fatal(err)
+	}
+	f.drain()
+	j := f.job(1001, 7)
+	if j.State != store.VoiceStateQueued || j.Attempts != 0 || f.tg.downloadCount() != 0 {
+		t.Fatalf("usage unavailable: job=%+v downloads=%d", j, f.tg.downloadCount())
+	}
+}
+
+func TestManualJobResumesAfterOffline(t *testing.T) {
+	cfg := voiceTestConfig()
+	cfg.Enabled = false
+	f := newVoiceFixture(t, cfg)
+	f.tg.downloadErrs = []error{rpc.NewError(rpc.CodeOffline, "telegram is offline")}
+	f.seed(1001, 7, store.VoiceKindVoice, 100, 3)
+	f.queue(1001, 7, store.VoiceKindVoice, store.VoiceSourceManual, 0)
+	f.start()
+	awaitCond(t, "offline pause", func() bool { return f.status().Paused == rpc.VoicePausedOffline })
+	awaitCond(t, "manual retry timer", func() bool { return f.clock.hasTimerAt(voiceT0.Add(voiceIdleInterval)) })
+	f.clock.AdvanceTo(voiceT0.Add(voiceIdleInterval))
+	f.awaitState(1001, 7, store.VoiceStateDone)
 }

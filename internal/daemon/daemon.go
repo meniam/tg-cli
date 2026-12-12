@@ -114,7 +114,7 @@ type daemon struct {
 	accessSnapshot       *access.Policy
 	ownerSecrets         *OwnerSecrets
 	phoneLimit           phoneLimiter
-	phoneResolveMu       sync.Mutex
+	phoneResolveMu       ctxlock.Lock
 	opts                 Options
 	log                  *slog.Logger
 	srv                  *rpc.Server
@@ -138,6 +138,7 @@ type daemon struct {
 	eventMu              sync.Mutex
 	deletionsMu          sync.Mutex
 	contactsMu           ctxlock.Lock
+	contactsGen          uint64
 	inlineMu             sync.Mutex
 	transcriptionMu      sync.Mutex
 	transcriptionWaiters map[transcriptionKey]*transcriptionWaiter
@@ -360,6 +361,7 @@ func Run(ctx context.Context, opts Options) error {
 			d.logConnection(runCtx, client, observeConnection)
 		}
 		d.supervisor = newClientSupervisor(runCtx, &d.admission, opts.Telegram, factory, prepare, func() bool { return d.getAuthLost() != "" }, onFailure, func() { readyOnce.Do(func() { close(autoReady) }) }, 30*time.Second)
+		d.supervisor.onReplaced = func() { d.voice.poke() }
 		go func() {
 			defer close(switchDone)
 			for {
@@ -434,20 +436,19 @@ func Run(ctx context.Context, opts Options) error {
 			case <-authorized:
 			}
 		}
-		contactsCtx := runCtx
-		if opts.NewTelegram != nil {
-			leaseCtx, client, release, err := d.acquireTelegram(runCtx)
+		contactsCtx := throttle.WithBackground(runCtx)
+		fetch := func(ctx context.Context) ([]rpc.Contact, error) {
+			if opts.NewTelegram == nil {
+				return d.telegram(ctx).Contacts(ctx)
+			}
+			leaseCtx, client, release, err := d.acquireTelegram(ctx)
 			if err != nil {
-				return
+				return nil, err
 			}
 			defer release()
-			contactsCtx = context.WithValue(leaseCtx, telegramContextKey{}, client)
+			return client.Contacts(leaseCtx)
 		}
-		if err := d.contactsMu.Acquire(contactsCtx); err != nil {
-			return
-		}
-		defer d.contactsMu.Release()
-		if _, err := d.syncContacts(throttle.WithBackground(contactsCtx)); err != nil && !errors.Is(err, context.Canceled) {
+		if _, err := d.syncContactsUsing(contactsCtx, fetch); err != nil && !errors.Is(err, context.Canceled) {
 			d.log.Warn("contact sync failed")
 		}
 	}()
@@ -629,12 +630,14 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodMessageScheduledList, d.scheduledList)
 	d.handle(rpc.MethodMessageScheduledDelete, d.scheduledDelete)
 	d.handle(rpc.MethodMessageScheduledSendNow, d.scheduledSendNow)
+	d.srv.SetMethodTimeout(rpc.MethodMessageScheduledSendNow, 600*time.Second)
 	d.handle(rpc.MethodMessageSend, d.messageSend)
 	d.handle(rpc.MethodMessageSendMedia, d.messageSendMedia)
 	d.srv.SetMethodTimeout(rpc.MethodMessageSendMedia, 600*time.Second)
 	d.handle(rpc.MethodMessageEdit, d.messageEdit)
 	d.handle(rpc.MethodMessageDelete, d.messageDelete)
 	d.handle(rpc.MethodMessageForward, d.messageForward)
+	d.srv.SetMethodTimeout(rpc.MethodMessageForward, 600*time.Second)
 	d.handle(rpc.MethodMessageReact, d.messageReact)
 	d.handle(rpc.MethodMessagePin, d.messagePin)
 	d.handle(rpc.MethodMessageUnpin, d.messageUnpin)

@@ -120,7 +120,7 @@ func TestThrottleResponseOnSuccessAndFailure(t *testing.T) {
 			limiter.Pause(tc.pause)
 			s := NewServer(nil)
 			s.Handle("read", func(ctx context.Context, _ json.RawMessage) (any, error) {
-				permit, err := limiter.Acquire(ctx, throttle.General, "", throttle.WaitFromContext(ctx))
+				permit, err := limiter.Acquire(ctx, throttle.General, "", 1, throttle.WaitFromContext(ctx))
 				if err != nil {
 					return nil, err
 				}

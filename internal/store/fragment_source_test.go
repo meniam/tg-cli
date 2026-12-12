@@ -36,6 +36,48 @@ func fragmentSourceFixture(t *testing.T) *DB {
 	return db
 }
 
+func TestFragmentPagesMatchFullRead(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	var messages []Message
+	for chat := int64(1); chat <= 3; chat++ {
+		for id := 1; id <= 22; id++ {
+			messages = append(messages, Message{ChatID: chat, ID: id, Date: int64(id / 3), Text: "text", Raw: raw(`{}`)})
+		}
+	}
+	if err := db.UpsertMessages(ctx, messages); err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []ChatFilter{{}, {Block: []int64{2}}, {Hide: true}} {
+		want, err := db.MessagesForFragments(ctx, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chats, err := db.FragmentChats(ctx, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []FragmentMessage
+		for _, chat := range chats {
+			var cursor FragmentCursor
+			for {
+				page, next, err := db.MessagesForFragmentsChat(ctx, filter, chat, cursor, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, page...)
+				if len(page) < 7 {
+					break
+				}
+				cursor = next
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("pages differ from full read: got %d, want %d", len(got), len(want))
+		}
+	}
+}
+
 func TestMessagesForFragmentsSelectsAndOrders(t *testing.T) {
 	db := fragmentSourceFixture(t)
 	got, err := db.MessagesForFragments(context.Background(), ChatFilter{})

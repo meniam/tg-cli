@@ -100,8 +100,12 @@ func (m *loginManager) begin(ctx context.Context) (*loginFlow, error) {
 	}()
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	timer := time.NewTimer(connectionWait)
+	defer timer.Stop()
 	select {
 	case <-client.Ready():
+	case <-timer.C:
+		return nil, rpc.NewError(rpc.CodeOffline, "telegram connection is not ready")
 	case <-fctx.Done():
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

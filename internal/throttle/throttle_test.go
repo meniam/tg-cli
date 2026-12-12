@@ -3,6 +3,7 @@ package throttle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -87,7 +88,7 @@ type acquireResult struct {
 func acquireAsync(l *Limiter, ctx context.Context, class Class, peer string, waited *Wait) <-chan acquireResult {
 	result := make(chan acquireResult, 1)
 	go func() {
-		p, err := l.Acquire(ctx, class, peer, waited)
+		p, err := l.Acquire(ctx, class, peer, 1, waited)
 		result <- acquireResult{p, err}
 	}()
 	return result
@@ -148,7 +149,7 @@ func TestRatesBurstsAndPeerKeys(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, nil)
 		for i := 0; i < DefaultGeneralBurst; i++ {
-			p, err := l.Acquire(context.Background(), General, "", nil)
+			p, err := l.Acquire(context.Background(), General, "", 1, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,12 +165,12 @@ func TestRatesBurstsAndPeerKeys(t *testing.T) {
 		}
 
 		private := limiterForTest(t, clock, nil)
-		p, err := private.Acquire(context.Background(), PrivateSend, "alice", nil)
+		p, err := private.Acquire(context.Background(), PrivateSend, "alice", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		p.Release()
-		other, err := private.Acquire(context.Background(), PrivateSend, "bob", nil)
+		other, err := private.Acquire(context.Background(), PrivateSend, "bob", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -183,7 +184,7 @@ func TestRatesBurstsAndPeerKeys(t *testing.T) {
 		receive(t, second).Release()
 
 		group := limiterForTest(t, clock, nil)
-		p, err = group.Acquire(context.Background(), GroupSend, "group-1", nil)
+		p, err = group.Acquire(context.Background(), GroupSend, "group-1", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +203,7 @@ func TestFIFOAndCanceledRequestSpendsNoToken(t *testing.T) {
 	audit10Test(t, func(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, func(c *Config) { c.GeneralBurst = 1; c.GeneralPerSecond = 1; c.Percent = 100 })
-		first, err := l.Acquire(context.Background(), General, "", nil)
+		first, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -258,11 +259,11 @@ func TestConcurrencyBound(t *testing.T) {
 	audit10Test(t, func(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, nil)
-		a, err := l.Acquire(context.Background(), General, "", nil)
+		a, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := l.Acquire(context.Background(), General, "", nil)
+		b, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +293,7 @@ func TestConcurrencyBound(t *testing.T) {
 func TestBackgroundQueueYieldsToNormalAndRunsAlone(t *testing.T) {
 	audit10Test(t, func(t *testing.T) {
 		l := limiterForTest(t, newFakeClock(), func(c *Config) { c.Concurrency = 1; c.GeneralBurst = 5 })
-		hold, err := l.Acquire(context.Background(), General, "", nil)
+		hold, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -312,7 +313,7 @@ func TestBackgroundQueueYieldsToNormalAndRunsAlone(t *testing.T) {
 		normalPermit.Release()
 		receive(t, background).Release()
 
-		hold, err = l.Acquire(context.Background(), General, "", nil)
+		hold, err = l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +329,7 @@ func TestBackgroundFloodGateFastRejectsNormal(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, nil)
 		l.PauseBackground(120 * time.Second)
-		_, err := l.Acquire(context.Background(), General, "", nil)
+		_, err := l.Acquire(context.Background(), General, "", 1, nil)
 		var flood *FloodWaitError
 		if !errors.As(err, &flood) || flood.RetryAfterSeconds != 120 {
 			t.Fatalf("fast flood error = %v", err)
@@ -343,7 +344,7 @@ func TestBackgroundFloodGateFastRejectsNormal(t *testing.T) {
 func TestBackgroundFloodGateRejectsAlreadyQueuedNormal(t *testing.T) {
 	audit10Test(t, func(t *testing.T) {
 		l := limiterForTest(t, newFakeClock(), func(c *Config) { c.Concurrency = 1 })
-		hold, err := l.Acquire(context.Background(), General, "", nil)
+		hold, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -381,7 +382,7 @@ func TestQueuedCountsWaitingRequestsOfEveryQueue(t *testing.T) {
 		if got := l.Queued(); got != 0 {
 			t.Fatalf("an idle limiter queues %d", got)
 		}
-		hold, err := l.Acquire(context.Background(), General, "", nil)
+		hold, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -427,7 +428,7 @@ func TestLiveRateChangeKeepsElapsedTokensAndWakesQueue(t *testing.T) {
 	audit10Test(t, func(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, func(c *Config) { c.GeneralPerSecond = 1; c.GeneralBurst = 1; c.Percent = 50 })
-		p, err := l.Acquire(context.Background(), General, "", nil)
+		p, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -460,7 +461,7 @@ func TestLiveRateChangeKeepsFileBucketElapsedTokens(t *testing.T) {
 		clock := newFakeClock()
 		l := limiterForTest(t, clock, func(c *Config) { c.Percent = 10 })
 		for range fileBurst {
-			p, err := l.Acquire(context.Background(), File, "", nil)
+			p, err := l.Acquire(context.Background(), File, "", 1, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,4 +502,97 @@ func TestLiveFloodWaitChangeWakesQueuedRequests(t *testing.T) {
 			t.Fatal("queued request was not woken")
 		}
 	})
+}
+
+func TestWeightedSendWaitsForEveryMessage(t *testing.T) {
+	audit10Test(t, func(t *testing.T) {
+		clock := newFakeClock()
+		l := limiterForTest(t, clock, nil)
+		weighted := func(ctx context.Context) <-chan acquireResult {
+			result := make(chan acquireResult, 1)
+			go func() { p, err := l.Acquire(ctx, GroupSend, "group", 10, nil); result <- acquireResult{p, err} }()
+			return result
+		}
+		result := weighted(context.Background())
+		awaitQueue(t, l, 1)
+		clock.Advance(44 * time.Second)
+		awaitQueue(t, l, 1)
+		clock.Advance(time.Second)
+		receive(t, result).Release()
+		// The ten-message reservation must not leave a larger burst behind.
+		next := acquireAsync(l, context.Background(), GroupSend, "group", nil)
+		awaitQueue(t, l, 1)
+		clock.Advance(5 * time.Second)
+		receive(t, next).Release()
+		ctx, cancel := context.WithCancel(context.Background())
+		canceled := weighted(ctx)
+		awaitQueue(t, l, 1)
+		cancel()
+		if got := <-canceled; !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("canceled batch: %v", got.err)
+		}
+		// Cancellation refunds the queued reservation, leaving only the last send.
+		next = acquireAsync(l, context.Background(), GroupSend, "group", nil)
+		awaitQueue(t, l, 1)
+		clock.Advance(5 * time.Second)
+		receive(t, next).Release()
+	})
+}
+
+func TestPeerWaitDoesNotBlockGeneral(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		t.Run(fmt.Sprint(background), func(t *testing.T) {
+			audit10Test(t, func(t *testing.T) {
+				c := newFakeClock()
+				l := limiterForTest(t, c, nil)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if background {
+					ctx = WithBackground(ctx)
+				}
+				p, err := l.Acquire(ctx, GroupSend, "group", 1, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Release()
+				first := acquireAsync(l, ctx, GroupSend, "group", nil)
+				synctest.Wait()
+				second := acquireAsync(l, ctx, GroupSend, "group", nil)
+				synctest.Wait()
+				general := acquireAsync(l, ctx, General, "", nil)
+				synctest.Wait()
+				select {
+				case r := <-general:
+					if r.err != nil {
+						t.Fatal(r.err)
+					}
+					r.permit.Release()
+				default:
+					t.Fatal("peer bucket blocked a general request")
+				}
+				other := acquireAsync(l, ctx, GroupSend, "other", nil)
+				synctest.Wait()
+				select {
+				case r := <-other:
+					if r.err != nil {
+						t.Fatal(r.err)
+					}
+					r.permit.Release()
+				default:
+					t.Fatal("peer bucket blocked another chat")
+				}
+				c.Advance(5 * time.Second)
+				receive(t, first).Release()
+				synctest.Wait()
+				select {
+				case r := <-second:
+					r.permit.Release()
+					t.Fatal("same peer overtook an earlier send")
+				default:
+				}
+				c.Advance(5 * time.Second)
+				receive(t, second).Release()
+			})
+		})
+	}
 }

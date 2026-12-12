@@ -64,7 +64,7 @@ func TestAudit10_AcquireRejectsInvalidRequests(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := limiterForTest(t, newFakeClock(), nil)
 			//nolint:staticcheck // a nil context is the case under test.
-			permit, err := l.Acquire(tc.ctx, tc.class, tc.peer, nil)
+			permit, err := l.Acquire(tc.ctx, tc.class, tc.peer, 1, nil)
 			if err == nil || permit != nil {
 				t.Fatalf("Acquire() = %v, %v, want an error", permit, err)
 			}
@@ -85,11 +85,11 @@ func TestAudit10_ReleaseIsIdempotentAndNilSafe(t *testing.T) {
 	l := limiterForTest(t, newFakeClock(), nil)
 	var nilPermit *Permit
 	nilPermit.Release()
-	general, err := l.Acquire(context.Background(), General, "", nil)
+	general, err := l.Acquire(context.Background(), General, "", 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := l.Acquire(context.Background(), File, "", nil)
+	file, err := l.Acquire(context.Background(), File, "", 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestAudit10_PauseBackgroundBoundaryAndRounding(t *testing.T) {
 		// A longer pause is reported with the seconds rounded up.
 		limited := limiterForTest(t, clock, nil)
 		limited.PauseBackground(10500 * time.Millisecond)
-		_, err := limited.Acquire(context.Background(), General, "", nil)
+		_, err := limited.Acquire(context.Background(), General, "", 1, nil)
 		var flood *FloodWaitError
 		if !errors.As(err, &flood) || flood.RetryAfterSeconds != 11 {
 			t.Fatalf("flood error = %v, want RetryAfterSeconds 11", err)
@@ -169,7 +169,7 @@ func audit10CalledFromAcquireGoroutine() bool {
 }
 
 func audit10AcquireBackground(l *Limiter, ctx context.Context, result chan<- acquireResult) {
-	p, err := l.Acquire(ctx, General, "", nil)
+	p, err := l.Acquire(ctx, General, "", 1, nil)
 	result <- acquireResult{p, err}
 }
 
@@ -184,7 +184,7 @@ func TestAudit10_CanceledAfterGrantSpendsNoToken(t *testing.T) {
 			c.GeneralPerSecond = 1
 			c.Percent = 100
 		})
-		first, err := l.Acquire(context.Background(), General, "", nil)
+		first, err := l.Acquire(context.Background(), General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

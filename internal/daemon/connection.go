@@ -61,6 +61,9 @@ func (d *daemon) logConnection(ctx context.Context, client Telegram, observe fun
 		if observe != nil {
 			observe(state)
 		}
+		if state.Connection == "ready" && d.voice != nil {
+			d.voice.poke()
+		}
 		if state.Connection == "disconnected" {
 			d.log.Warn("telegram connection", "state", state.Connection, "dc", state.DC)
 		} else {

@@ -52,7 +52,11 @@ func TestRawMigrationFromEight(t *testing.T) {
 	}
 	defer db.Close()
 	for _, table := range tables {
-		if got := schemaCount(t, db.read, "SELECT count(*) FROM "+table); got != counts[table] {
+		query := "SELECT count(*) FROM " + table
+		if table == "meta" {
+			query += " WHERE key<>'transcript_backfill_version'"
+		}
+		if got := schemaCount(t, db.read, query); got != counts[table] {
 			t.Errorf("%s rows=%d, want %d", table, got, counts[table])
 		}
 	}

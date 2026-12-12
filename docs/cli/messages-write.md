@@ -128,7 +128,7 @@ tg message scheduled send-now <chat> <id>... [flags]
 
 The chat must be visible and in `write`; every id is positive. `--dry-run` makes no Telegram write and returns `messages: null`. A real call returns a `messages` array. If Telegram returns complete delivered message objects, the Daemon marks them `out: true` and saves them through the normal message store. If it returns only delivered ids, the items contain `chat_id`, `id`, `date: ""`, `text: ""`, and `out: true`; they are not saved locally.
 
-At most 1000 IDs are accepted. Requests are sent in groups of at most 100; a partial result follows the batch envelope described in the [overview](overview.md#the-answer-envelope).
+The whole call has a 10-minute deadline. Each message spends a chat token, so 100 messages to a group need about 8 minutes 15 seconds at the default rate before sending. At most 1000 IDs are accepted. Requests are sent in groups of at most 100; a partial result follows the batch envelope described in the [overview](overview.md#the-answer-envelope).
 
 ```sh
 tg message scheduled send-now @release_team 17
@@ -404,7 +404,7 @@ tg message forward <from> <to> <id>... [flags]
 
 **Preconditions.** A running Daemon, a login, the source chat readable by the access lists and the target chat in `write`. No `--yes`. A forward is not saved to the local database.
 
-At most 1000 IDs are sent in groups of at most 100. Each returned message has `source_id`, the original message ID; `date` is empty if Telegram returned no date. A missing correlated ID appears in `errors`; an uncorrelated response is an error. `FLOOD_WAIT` or loss of authorization stops later groups. Other failed groups do not stop them. A partial result saved under an idempotency key is replayed with `replayed: true` and exit 1; retry failed IDs in a new call with a new key.
+The whole call has a 10-minute deadline. Each forwarded message spends a token of the destination chat; 100 messages to a group need about 8 minutes 15 seconds at the default rate before sending. At most 1000 IDs are sent in groups of at most 100. Each returned message has `source_id`, the original message ID; `date` is empty if Telegram returned no date. A missing correlated ID appears in `errors`; an uncorrelated response is an error. `FLOOD_WAIT` or loss of authorization stops later groups. Other failed groups do not stop them. A partial result saved under an idempotency key is replayed with `replayed: true` and exit 1; retry failed IDs in a new call with a new key.
 
 A partial answer exits with code 1:
 

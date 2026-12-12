@@ -2,8 +2,51 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
+
+func TestChronologyIndexAvoidsTieSort(t *testing.T) {
+	db := openTestDB(t)
+	rows, err := db.read.Query(`EXPLAIN QUERY PLAN SELECT date,id FROM messages WHERE chat_id=? ORDER BY date,id LIMIT 1 OFFSET ?`, 42, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var usesIndex bool
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(detail, "TEMP B-TREE") {
+			t.Fatalf("chronology requires a temporary sort: %s", detail)
+		}
+		usesIndex = usesIndex || strings.Contains(detail, "messages_chat_date_id_idx")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !usesIndex {
+		t.Fatal("chronology index is not used")
+	}
+}
+
+func TestTrimKeepsExactBoundaryOnEqualDates(t *testing.T) {
+	db := openTestDB(t)
+	seedChatMessages(t, db, 42, 150)
+	if _, err := db.write.Exec(`UPDATE messages SET date=1 WHERE chat_id=42`); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := db.TrimChatMessages(context.Background(), 42, 100)
+	if err != nil || removed != 55 {
+		t.Fatalf("removed %d: %v", removed, err)
+	}
+	if got := schemaCount(t, db.read, `SELECT min(id) FROM messages WHERE chat_id=42`); got != 56 {
+		t.Fatalf("oldest kept id = %d, want 56", got)
+	}
+}
 
 func seedChatMessages(t *testing.T, db *DB, chatID int64, n int) {
 	t.Helper()

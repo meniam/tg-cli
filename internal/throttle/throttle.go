@@ -105,12 +105,14 @@ type bucket struct {
 }
 
 type waiter struct {
-	ctx     context.Context
-	class   Class
-	peer    string
-	ready   chan struct{}
-	granted bool
-	err     error
+	ctx      context.Context
+	class    Class
+	peer     string
+	ready    chan struct{}
+	granted  bool
+	weight   int
+	reserved bool
+	err      error
 }
 
 // FloodWaitError reports an account pause caused by background history sync.
@@ -134,6 +136,7 @@ type Limiter struct {
 	pausedUntil        time.Time
 	pausedByBackground bool
 	wake               chan struct{}
+	gateWake           chan struct{}
 	fileWake           chan struct{}
 	fileBucket         bucket
 	fileQueue          []*waiter
@@ -157,7 +160,7 @@ func New(cfg Config, clock Clock) (*Limiter, error) {
 		clock: clock, cfg: cfg,
 		general: bucket{tokens: float64(cfg.GeneralBurst), last: clock.Now()},
 		private: make(map[string]*bucket), group: make(map[string]*bucket),
-		wake: make(chan struct{}, 1), fileWake: make(chan struct{}, 1),
+		wake: make(chan struct{}, 1), gateWake: make(chan struct{}), fileWake: make(chan struct{}, 1),
 		fileBucket: bucket{tokens: fileBurst, last: clock.Now()},
 	}, nil
 }
@@ -259,16 +262,21 @@ func (p *Permit) Release() {
 }
 
 // Acquire waits for the account gate, tokens and a concurrency slot. Normal
-// requests precede background requests; each queue remains FIFO. A canceled
-// queued request spends no token.
-func (l *Limiter) Acquire(ctx context.Context, class Class, peer string, waited *Wait) (*Permit, error) {
+// requests precede background requests. A wait for one peer's tokens can be
+// bypassed by another peer, preserving order within each peer. Weight counts
+// messages in a send; other classes require weight 1. Cancellation refunds a
+// queued reservation.
+func (l *Limiter) Acquire(ctx context.Context, class Class, peer string, weight int, waited *Wait) (*Permit, error) {
 	if ctx == nil {
 		return nil, errors.New("nil context")
 	}
 	if class == File {
+		if weight != 1 {
+			return nil, errors.New("invalid throttle weight")
+		}
 		return l.acquireFile(ctx, waited)
 	}
-	if class > GroupSend || (class != General && peer == "") {
+	if weight < 1 || class > GroupSend || (class != General && peer == "") || (class == General && weight != 1) {
 		return nil, errors.New("invalid throttle request")
 	}
 	if err := ctx.Err(); err != nil {
@@ -283,13 +291,16 @@ func (l *Limiter) Acquire(ctx context.Context, class Class, peer string, waited 
 			return nil, err
 		}
 	}
+	w := &waiter{ctx: ctx, class: class, peer: peer, weight: weight, ready: make(chan struct{})}
+	if len(l.queue) == 0 && (!background || len(l.backgroundQueue) == 0) {
+		l.reservePeer(now, w)
+	}
 	if len(l.queue) == 0 && (!background || len(l.backgroundQueue) == 0) && l.active < l.cfg.Concurrency && !now.Before(l.pausedUntil) && l.delay(now, class, peer) == 0 {
 		l.consume(now, class, peer)
 		l.active++
 		l.mu.Unlock()
 		return &Permit{limiter: l}, nil
 	}
-	w := &waiter{ctx: ctx, class: class, peer: peer, ready: make(chan struct{})}
 	if background {
 		l.backgroundQueue = append(l.backgroundQueue, w)
 	} else {
@@ -309,6 +320,7 @@ func (l *Limiter) Acquire(ctx context.Context, class Class, peer string, waited 
 				l.mu.Lock()
 				l.active--
 				l.refund(l.clock.Now(), class, peer)
+				l.unreservePeer(l.clock.Now(), w)
 				l.signal()
 				l.mu.Unlock()
 			}
@@ -335,10 +347,51 @@ func (l *Limiter) Acquire(ctx context.Context, class Class, peer string, waited 
 				}
 			}
 		}
+		l.unreservePeer(l.clock.Now(), w)
 		l.signal()
 		l.mu.Unlock()
 		waited.add(l.clock.Now().Sub(now))
 		return nil, ctx.Err()
+	}
+}
+
+// WaitGate admits authorization transfer work through the account pause and
+// general bucket without another concurrency slot. A migrating request can
+// already hold a slot, so this must not queue behind requests waiting for one.
+func (l *Limiter) WaitGate(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("nil context")
+	}
+	start := l.clock.Now()
+	defer func() { WaitFromContext(ctx).add(l.clock.Now().Sub(start)) }()
+	for {
+		l.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			l.mu.Unlock()
+			return err
+		}
+		now := l.clock.Now()
+		if !BackgroundFromContext(ctx) {
+			if err := l.backgroundFloodError(now); err != nil {
+				l.mu.Unlock()
+				return err
+			}
+		}
+		delay := max(l.pausedUntil.Sub(now), l.delay(now, General, ""))
+		if delay <= 0 {
+			l.consume(now, General, "")
+			l.mu.Unlock()
+			return nil
+		}
+		wake := l.gateWake
+		l.mu.Unlock()
+		timer := l.clock.NewTimer(now.Add(delay))
+		select {
+		case <-timer.C():
+		case <-wake:
+		case <-ctx.Done():
+		}
+		timer.Stop()
 	}
 }
 
@@ -383,6 +436,8 @@ func (l *Limiter) pause(d time.Duration, background bool) {
 }
 
 func (l *Limiter) signal() {
+	close(l.gateWake)
+	l.gateWake = make(chan struct{})
 	select {
 	case l.fileWake <- struct{}{}:
 	default:
@@ -407,7 +462,8 @@ func (l *Limiter) run() {
 		if background {
 			queue = &l.backgroundQueue
 		}
-		w := (*queue)[0]
+		index := 0
+		w := (*queue)[index]
 		if w.ctx.Err() != nil {
 			*queue = (*queue)[1:]
 			l.signal()
@@ -419,12 +475,14 @@ func (l *Limiter) run() {
 			if err := l.backgroundFloodError(now); err != nil {
 				*queue = (*queue)[1:]
 				l.signal()
+				l.unreservePeer(now, w)
 				w.err = err
 				close(w.ready)
 				l.mu.Unlock()
 				continue
 			}
 		}
+		l.reservePeer(now, w)
 		var delay time.Duration
 		if now.Before(l.pausedUntil) {
 			delay = l.pausedUntil.Sub(now)
@@ -432,10 +490,28 @@ func (l *Limiter) run() {
 		if tokenDelay := l.delay(now, w.class, w.peer); tokenDelay > delay {
 			delay = tokenDelay
 		}
+		// Only a peer bucket may be bypassed. Account tokens, the pause and
+		// ordinary concurrency retain their queue order and priority.
+		if delay > 0 && !now.Before(l.pausedUntil) && l.delay(now, General, "") == 0 && l.active < l.cfg.Concurrency {
+			seen := map[string]bool{w.peer: true}
+			for i, candidate := range (*queue)[1:] {
+				if candidate.ctx.Err() != nil || (candidate.class != General && seen[candidate.peer]) {
+					continue
+				}
+				seen[candidate.peer] = true
+				l.reservePeer(now, candidate)
+				candidateDelay := l.delay(now, candidate.class, candidate.peer)
+				if candidateDelay == 0 {
+					w, index, delay = candidate, i+1, 0
+					break
+				}
+				delay = min(delay, candidateDelay)
+			}
+		}
 		if delay == 0 && l.active < l.cfg.Concurrency {
 			l.consume(now, w.class, w.peer)
 			l.active++
-			*queue = (*queue)[1:]
+			*queue = append((*queue)[:index], (*queue)[index+1:]...)
 			w.granted = true
 			l.signal()
 			close(w.ready)
@@ -521,4 +597,27 @@ func (l *Limiter) refund(now time.Time, class Class, peer string) {
 		b.tokens = min(float64(burst), refill(b, now, rate, burst)+1)
 		b.last = now
 	}
+}
+
+// reservePeer records the tokens beyond the final message as bucket debt.
+// Refill repays the debt at the existing rate; the burst never grows. Only the
+// first waiter of a peer may reserve, and cancellation returns its reservation.
+func (l *Limiter) reservePeer(now time.Time, w *waiter) {
+	if w.class == General || w.reserved || w.weight <= 1 {
+		return
+	}
+	b, rate, burst := l.peerBucket(w.class, w.peer)
+	b.tokens = refill(b, now, rate, burst) - float64(w.weight-1)
+	b.last = now
+	w.reserved = true
+}
+
+func (l *Limiter) unreservePeer(now time.Time, w *waiter) {
+	if !w.reserved {
+		return
+	}
+	b, rate, burst := l.peerBucket(w.class, w.peer)
+	b.tokens = min(float64(burst), refill(b, now, rate, burst)+float64(w.weight-1))
+	b.last = now
+	w.reserved = false
 }

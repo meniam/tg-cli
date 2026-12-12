@@ -149,9 +149,9 @@ Out of scope (с причиной):
 - Где: `internal/rpc/frame.go:68` (`write` вызывает `writeWithTimeout(v, 0)`), `frame.go:80` (`f.mu.Lock()` без контекста), `frame.go:90`; слот освобождается после записи: `internal/rpc/server.go:250–252`, `server.go:281–286`; `ServeConn` ждёт `wg.Wait()` до `c.Close()`: `server.go:199–203`.
 - Сценарий: два клиента шлют по 8 запросов с большими ответами и не читают сокет; запись зависает, все 16 слотов заняты навсегда, `ping`, `status` и `shutdown` получают `busy`.
 - Исправление:
-  - [ ] `frameWriter` получает предел записи ответа `responseWriteTimeout = 10 * time.Second` и применяет `SetWriteDeadline` к каждой записи, включая ответы и ошибки `readLoop`; ожидание `mu` заменяется на канал-семафор с `select` по таймеру, чтобы ожидание права записи тоже было ограничено.
-  - [ ] Ошибка записи или таймаут закрывают соединение (`sc.c.Close()`), как сейчас при ошибке записи.
-  - [ ] `ServeConn` после выхода `readLoop` по EOF закрывает транспорт (`c.Close()`) до `wg.Wait()`; отменённые обработчики выходят с ошибкой записи.
+  - [x] `frameWriter` получает предел записи ответа `responseWriteTimeout = 10 * time.Second` и применяет `SetWriteDeadline` к каждой записи, включая ответы и ошибки `readLoop`; ожидание `mu` заменяется на канал-семафор с `select` по таймеру, чтобы ожидание права записи тоже было ограничено.
+  - [x] Ошибка записи или таймаут закрывают соединение (`sc.c.Close()`), как сейчас при ошибке записи.
+  - [x] `ServeConn` после выхода `readLoop` по EOF закрывает транспорт (`c.Close()`) до `wg.Wait()`; отменённые обработчики выходят с ошибкой записи.
 - Тест (падает до правки): `internal/rpc/server_test.go` `TestUnreadResponsesFreeSlots`: сервер на `net.Pipe` или Unix-сокете в `t.TempDir()`, обработчик возвращает ответ 900 КиБ, 2 клиента по 8 запросов не читают; через `responseWriteTimeout` (в тесте переопределён на 100 мс) третий клиент получает ответ на `ping`. До правки третий клиент получает `busy`.
 
 ### R2 (P1). Число незавершённых соединений не ограничено; `Accept` с ошибкой останавливает Daemon
@@ -159,9 +159,9 @@ Out of scope (с причиной):
 - Где: `internal/rpc/server.go:168–179` (горутина на соединение, `return err` из `Serve`), `frame.go:32` (чтение без дедлайна); остановка: `internal/daemon/daemon.go:1003–1006`.
 - Сценарий: локальный процесс открывает тысячи соединений без перевода строки; дескрипторы кончаются, `Accept` возвращает `EMFILE`, `Serve` выходит, Daemon останавливается.
 - Исправление:
-  - [ ] Лимит одновременных соединений `MaxConnections = 64`: лишнее соединение получает одну строку ошибки `busy` и закрывается.
-  - [ ] Дедлайн чтения незавершённого кадра: после первого байта строки кадр должен прийти за `frameReadTimeout = 30 * time.Second`; простой между кадрами не ограничен (подписка `message watch` живёт долго).
-  - [ ] Временная ошибка `Accept` (`net.Error` с `Timeout()`, `EMFILE`, `ENFILE`) даёт паузу 5 мс, удваивая до 1 с, и цикл продолжается; `Serve` выходит только при закрытии.
+  - [x] Лимит одновременных соединений `MaxConnections = 64`: лишнее соединение получает одну строку ошибки `busy` и закрывается.
+  - [x] Дедлайн чтения незавершённого кадра: после первого байта строки кадр должен прийти за `frameReadTimeout = 30 * time.Second`; простой между кадрами не ограничен (подписка `message watch` живёт долго).
+  - [x] Временная ошибка `Accept` (`net.Error` с `Timeout()`, `EMFILE`, `ENFILE`) даёт паузу 5 мс, удваивая до 1 с, и цикл продолжается; `Serve` выходит только при закрытии.
 - Тест: `TestAcceptErrorDoesNotStopServe` с listener-обёрткой, которая один раз возвращает `syscall.EMFILE`: до правки `Serve` возвращает ошибку. `TestConnectionLimit`: 65-е соединение получает `busy`.
 - Контракт: `docs/contracts.md:8` получает строку о лимите 64 соединений и 30 с на кадр.
 
@@ -170,7 +170,7 @@ Out of scope (с причиной):
 - Где: `internal/rpc/client.go:70–90` (`readLoop` кладёт событие в канал синхронно), размер `internal/rpc/hub.go:10` (1000); запись в stdout `internal/cli/watch_cmd.go:93`.
 - Сценарий: медленный обработчик `message watch` или зависший stdout заполняет очередь; `readLoop` перестаёт читать сокет, параллельный `Call` не получает ответ, разрыв сервера не замечен.
 - Исправление:
-  - [ ] При полной очереди `readLoop` закрывает подписку с `LaggedError` (курсор последнего доставленного события) и соединение, не блокируясь; поведение совпадает с серверным `lagged` из контракта («Live event stream»).
+  - [x] При полной очереди `readLoop` закрывает подписку с `LaggedError` (курсор последнего доставленного события) и соединение, не блокируясь; поведение совпадает с серверным `lagged` из контракта («Live event stream»).
 - Тест: `internal/rpc/client_test.go` `TestSlowSubscriberDoesNotBlockReader`: обработчик блокируется, сервер шлёт 1001 событие и затем ответ на `Call`; до правки `Call` ждёт до таймаута теста.
 
 ### R4 (P2). `auth.start` ждёт готовности клиента дольше 15 секунд
@@ -178,7 +178,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/login.go:84–107` (`select` по `client.Ready()` и `fctx`, `fctx` от `m.baseCtx` с `loginTimeout`), контракт `docs/contracts.md:92` (ожидание соединения до 15 с).
 - Сценарий: сеть недоступна; `auth login` ждёт до 120 с RPC-дедлайна вместо 15 с и `offline`.
 - Исправление:
-  - [ ] Ожидание `Ready()` ограничено `connectionWait` (15 с, `internal/daemon/connection.go:72`); по истечении `rpc.CodeOffline`.
+  - [x] Ожидание `Ready()` ограничено `connectionWait` (15 с, `internal/daemon/connection.go:72`); по истечении `rpc.CodeOffline`.
 - Тест: `internal/daemon/login_test.go` `TestLoginStartOfflineAfterConnectionWait` на fake clock: `Ready()` не закрывается, ответ `offline` через 15 с; до правки ответа нет до отмены контекста.
 
 ### R5 (P2). Ошибка ротации журнала навсегда выключает журнал
@@ -186,7 +186,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/journal.go:77–94` (`j.file = nil` до переименований), `journal.go:64–66` (`os.ErrClosed` навсегда).
 - Сценарий: временная ошибка `Rename` при ротации; все следующие записи `request` теряются до перезапуска, контракт «один record на запрос» нарушен.
 - Исправление:
-  - [ ] При ошибке ротации `rotate` снова открывает `j.path` на дозапись (`open`) и возвращает ошибку один раз; следующая запись пробует ротацию снова не раньше чем через 1 минуту; ошибка пишется в stderr процесса.
+  - [x] При ошибке ротации `rotate` снова открывает `j.path` на дозапись (`open`) и возвращает ошибку один раз; следующая запись пробует ротацию снова не раньше чем через 1 минуту; ошибка пишется в stderr процесса.
 - Тест: `internal/daemon/journal_test.go` `TestJournalSurvivesFailedRotation`: каталог с файлом `daemon.log.2`, сделанным каталогом (переименование падает); после ошибки следующая `Write` успешна. До правки `os.ErrClosed`.
 
 ## Поток S2. Throttle и лимиты Telegram
@@ -199,8 +199,8 @@ Out of scope (с причиной):
 - Сценарий A: две команды статистики получают `STATS_MIGRATE` в неавторизованный DC, обе держат оба permit (параллелизм 2), их `exportAuthorization` ждёт permit; всё ждёт до `MigrationTimeout` 15 с, остальные запросы аккаунта стоят.
 - Сценарий B: `importAuthorization` получает `FLOOD_WAIT_120`; пауза аккаунта не ставится, параллельные команды продолжают слать запросы; import может уйти во время уже действующей паузы.
 - Исправление:
-  - [ ] Подключить `telegram.Options.OnTransfer` (gotd `options.go:212`) в `internal/tgclient/client.go:108`: обработчик помечает контекст `withTransfer(ctx)`; middleware для помеченного контекста не берёт concurrency permit (токен общего бакета и пауза аккаунта остаются), потому что внешний вызов уже держит permit.
-  - [ ] Тот же обработчик перед `fn(ctx)` ждёт паузу аккаунта (`limiter.WaitGate(ctx)`, новый метод: ждёт `pausedUntil`, токен общего бакета) и после `fn` разбирает ошибку: `FLOOD_WAIT_X` ставит `limiter.Pause`.
+  - [x] Подключить `telegram.Options.OnTransfer` (gotd `options.go:212`) в `internal/tgclient/client.go:108`: обработчик помечает контекст `withTransfer(ctx)`; middleware для помеченного контекста не берёт concurrency permit (токен общего бакета и пауза аккаунта остаются), потому что внешний вызов уже держит permit.
+  - [x] Тот же обработчик перед `fn(ctx)` ждёт паузу аккаунта (`limiter.WaitGate(ctx)`, новый метод: ждёт `pausedUntil`, токен общего бакета) и после `fn` разбирает ошибку: `FLOOD_WAIT_X` ставит `limiter.Pause`.
 - Тест (падает до правки): `internal/tgclient/transfer_auth_test.go` `TestTwoStatsMigrateDoNotDeadlock`: fake invoker, который на первый вызов отвечает `STATS_MIGRATE_2`, клиент с production middleware и `Concurrency=2`; две параллельные команды завершаются за 1 с. До правки ждут `MigrationTimeout`. Второй тест `TestImportFloodWaitPausesAccount`: import отвечает `FLOOD_WAIT_120`, следующий обычный запрос получает `flood_wait` с остатком.
 - Контракт: `docs/contracts.md:11` получает строку: передача авторизации проходит общий gate без отдельного слота.
 
@@ -209,9 +209,9 @@ Out of scope (с причиной):
 - Где: `internal/tgclient/throttle.go:17–49` (`classifyRequest` не смотрит на `len(ID)` и `len(MultiMedia)`), `internal/tgclient/batch_write.go:23`, `batch_write.go:30` (пачки по 100), `internal/tgclient/scheduled.go:98`.
 - Сценарий: `message forward` 1000 ID в группу уходит 10 пачками за ~45 с, первая пачка выпускает 100 сообщений за один токен; собственный лимит 12 сообщений в минуту в группу превышен на порядки.
 - Исправление по варианту Q2 (рекомендация A):
-  - [ ] `classifyRequest` возвращает вес: `len(ID)` для `messages.forwardMessages`, `len(ID)` для `messages.sendScheduledMessages`, `len(MultiMedia)` для `messages.sendMultiMedia`, 1 для остальных.
-  - [ ] `Limiter.Acquire` принимает вес и расходует столько токенов бакета чата; burst не растёт; ожидание считается от недостающих токенов.
-  - [ ] Размер пачки в `batch_write.go` и `scheduled.go` остаётся 100; RPC-таймаут методов `message.forward` и `message.scheduled.send_now` поднимается так, чтобы пачка из 100 сообщений в группу успевала (100 / 12 в минуту ≈ 8,3 мин), или по варианту Q2 B пачка режется до числа доступных токенов.
+  - [x] `classifyRequest` возвращает вес: `len(ID)` для `messages.forwardMessages`, `len(ID)` для `messages.sendScheduledMessages`, `len(MultiMedia)` для `messages.sendMultiMedia`, 1 для остальных.
+  - [x] `Limiter.Acquire` принимает вес и расходует столько токенов бакета чата; burst не растёт; ожидание считается от недостающих токенов.
+  - [x] Размер пачки в `batch_write.go` и `scheduled.go` остаётся 100; RPC-таймаут методов `message.forward` и `message.scheduled.send_now` поднимается так, чтобы пачка из 100 сообщений в группу успевала (100 / 12 в минуту ≈ 8,3 мин), или по варианту Q2 B пачка режется до числа доступных токенов.
 - Тест: `internal/throttle/throttle_test.go` `TestWeightedSendWaitsForEveryMessage` на fake clock: вес 10 в групповой бакет ждёт 45 с (9 токенов по 5 с). До правки ждёт 0.
 - Контракт и решение: `docs/contracts.md:7`, `:11`; решение `20261114_0310` получает запись `revises` (см. «Записи журналов»).
 
@@ -220,7 +220,7 @@ Out of scope (с причиной):
 - Где: `internal/tgclient/transfer.go:79–100` (цикл `for` без счётчика).
 - Сценарий: постоянный `FLOOD_WAIT_1` на части файла держит слот передачи до таймаута RPC (600 с у download); две такие передачи занимают оба слота.
 - Исправление:
-  - [ ] Не больше 5 повторов и не больше `2 * autoWait` суммарного ожидания на одну часть; дальше возвращается последний `flood_wait` (код 6).
+  - [x] Не больше 5 повторов и не больше `2 * autoWait` суммарного ожидания на одну часть; дальше возвращается последний `flood_wait` (код 6).
 - Тест: `internal/tgclient/transfer_test.go` `TestFilePartFloodRetriesAreBounded`: fake invoker всегда отвечает `FLOOD_WAIT_1`; вызов возвращает ошибку после 5 повторов. До правки висит до отмены контекста теста.
 
 ### T4 (P2). Downloader бесконечно повторяет `TIMEOUT` и блокирует voice worker
@@ -228,7 +228,7 @@ Out of scope (с причиной):
 - Где: gotd `telegram/downloader/reader.go:124–135` и `verifier.go:128–135` (повтор `isRetryableTimeout` без предела и паузы), `retry.go:36`; путь проекта `internal/tgclient/download.go:124`, `transfer.go:80`; голосовая задача `internal/daemon/voice_job.go:242` (контекст без дедлайна).
 - Сценарий: `upload.getFile` стабильно отвечает `TIMEOUT`; `DownloadToFile` не возвращается, единственный voice worker занят, повторы 10/60/300 с из контракта не наступают.
 - Исправление:
-  - [ ] `fileInvoker.Invoke` считает `TIMEOUT` одного запроса: после 3 подряд он возвращает `rpc.NewError(rpc.CodeTelegram, "file part timed out")`, ошибку, которую `isRetryableTimeout` не узнаёт; между повторами пауза 1 с, 2 с с учётом контекста.
+  - [x] `fileInvoker.Invoke` считает `TIMEOUT` одного запроса: после 3 подряд он возвращает `rpc.NewError(rpc.CodeTelegram, "file part timed out")`, ошибку, которую `isRetryableTimeout` не узнаёт; между повторами пауза 1 с, 2 с с учётом контекста.
 - Тест: `TestFilePartTimeoutIsBounded`: fake invoker всегда отвечает `TIMEOUT`, `Parallel` возвращает ошибку за 3 повтора. До правки висит.
 
 ### T5 (P1, ждёт Q3). Автоповтор `contacts.resolvePhone` обходит лимит 3 с и 20 в сутки
@@ -236,7 +236,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/users.go:189–193` (`phoneLimit.take` один раз), `internal/tgclient/phone_read.go:24`, `internal/tgclient/throttle.go:159–164` (повтор общего класса после `FLOOD_WAIT ≤ 10 с`).
 - Сценарий: `user profile <phone>` получает `FLOOD_WAIT_1`, через 1 с уходит второй `resolvePhone`; интервал 3 с нарушен, счётчик суток видит один вызов из двух.
 - Исправление по Q3 (рекомендация A):
-  - [ ] Middleware не повторяет `*tg.ContactsResolvePhoneRequest` (как запись: добавить в список без повтора, отдельно от `writeRequest`, чтобы не менять класс безопасности); `FLOOD_WAIT` возвращается вызывающему с `retry_after_seconds`.
+  - [x] Middleware не повторяет `*tg.ContactsResolvePhoneRequest` (как запись: добавить в список без повтора, отдельно от `writeRequest`, чтобы не менять класс безопасности); `FLOOD_WAIT` возвращается вызывающему с `retry_after_seconds`.
 - Тест: `internal/tgclient/throttle_test.go` `TestResolvePhoneIsNotRetried`: fake invoker отвечает `FLOOD_WAIT_1`, invoker вызван ровно один раз. До правки два.
 
 ### T6 (P2). Файловая очередь не даёт быстрый отказ при длинной фоновой паузе
@@ -244,8 +244,8 @@ Out of scope (с причиной):
 - Где: `internal/throttle/files.go:34–84` (`acquireFile` без `backgroundFloodError`), `files.go:86–110` (`runFiles` ждёт `pausedUntil`), `internal/tgclient/throttle.go:125–126` (все части файла помечены фоном).
 - Сценарий: ручной `message download` ждёт часть, history sync получает `FLOOD_WAIT_3600`; вместо exit 6 сразу команда ждёт 600 с и падает по таймауту, держа слот передачи.
 - Исправление:
-  - [ ] Middleware не перезаписывает метку: часть файла получает фон только если контекст вызова уже фоновый (`throttle.IsBackground(ctx)`; голосовой worker и индексатор превью ставят метку сами).
-  - [ ] `acquireFile` и `runFiles` для нефонового ожидающего применяют `backgroundFloodError` при входе и в очереди, как обычный `Acquire`.
+  - [x] Middleware не перезаписывает метку: часть файла получает фон только если контекст вызова уже фоновый (`throttle.IsBackground(ctx)`; голосовой worker и индексатор превью ставят метку сами).
+  - [x] `acquireFile` и `runFiles` для нефонового ожидающего применяют `backgroundFloodError` при входе и в очереди, как обычный `Acquire`.
 - Тест: `internal/throttle/files_test.go` `TestManualFilePartFailsFastDuringBackgroundFlood` на fake clock: фоновая пауза 3600 с, ручная часть получает `FloodWaitError` сразу. До правки ждёт.
 - Проверить: голосовой worker (`internal/daemon/voice_job.go`) и превью web ставят `throttle.WithBackground` до `DownloadToFile`; если нет, T6 ставит метку в `internal/tgclient/download.go` `DownloadToFile` (это файл S2).
 
@@ -254,7 +254,7 @@ Out of scope (с причиной):
 - Где: `internal/throttle/throttle.go:405–445` (смотрит только `(*queue)[0]`).
 - Сценарий: вторая отправка в ту же группу ждёт токен 5 с (или 300 с при `TG_CLI_THROTTLE_PERCENT=1`); `getDialogs` и `getDifference` стоят за ней.
 - Исправление по Q1 (рекомендация B):
-  - [ ] `run` выбирает первого ожидающего, у которого нет задержки бакета чата; порядок внутри одного `peer` сохраняется (ожидающий не обгоняет более ранний того же `peer`); общий бакет, пауза и параллелизм по-прежнему FIFO.
+  - [x] `run` выбирает первого ожидающего, у которого нет задержки бакета чата; порядок внутри одного `peer` сохраняется (ожидающий не обгоняет более ранний того же `peer`); общий бакет, пауза и параллелизм по-прежнему FIFO.
 - Тест: `TestPeerWaitDoesNotBlockGeneral`: отправка в группу без токена, следом обычный запрос; обычный проходит сразу. До правки ждёт 5 с.
 
 ## Поток S3. Фоновые рабочие Daemon
@@ -266,9 +266,9 @@ Out of scope (с причиной):
 - Где: `internal/daemon/chat_full_sync.go:346–351` (`defer release()` до конца `runChat`), `:359–361`, `:385` (`m.clock.Sleep(m.ctx, ...)`), `:397` (второй lease при живом первом); отмена `:270–284` (будит `m.wake`, сон его не слушает); ожидание освобождения `internal/daemon/admission.go:87–108`; замена клиента `internal/daemon/restart.go:72`.
 - Сценарий: `ChatFull` получает `FLOOD_WAIT_3600`; перезапуск клиента (переход на WSS при `transport=auto`) через 30 с отменяет lease, но сон держит его час; все Telegram-операции отвечают `offline`. `chat full cancel` и новый `start` ждут тот же час.
 - Исправление:
-  - [ ] `runChat` отпускает lease сразу после `ChatFull` (явный `release()` вместо `defer` до конца), до `waitFlood`.
-  - [ ] Каждый запуск задачи получает `runCtx, runCancel := context.WithCancel(m.ctx)`; `cancelJob` и новый `start` вызывают `runCancel`; `waitFlood` спит на `runCtx`.
-  - [ ] Повтор после паузы берёт новый lease (`m.telegram(runCtx)`) и отпускает его после запроса.
+  - [x] `runChat` отпускает lease сразу после `ChatFull` (явный `release()` вместо `defer` до конца), до `waitFlood`.
+  - [x] Каждый запуск задачи получает `runCtx, runCancel := context.WithCancel(m.ctx)`; `cancelJob` и новый `start` вызывают `runCancel`; `waitFlood` спит на `runCtx`.
+  - [x] Повтор после паузы берёт новый lease (`m.telegram(runCtx)`) и отпускает его после запроса.
 - Тест (падает до правки): `internal/daemon/chat_full_sync_test.go` `TestChatFullFloodWaitReleasesLease`: fake client отвечает `FLOOD_WAIT` с остатком 1 ч, `drain` завершается за 1 с fake clock. `TestChatFullCancelInterruptsFloodWait`: `cancel` и новый `start` начинают новый чат без ожидания часа.
 - Контракт: `docs/contracts.md:207` дополняется: `cancel` прерывает и ожидание `FLOOD_WAIT`; пауза аккаунта остаётся.
 
@@ -277,7 +277,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/chat_full_sync.go:195–222` (проверка `hasActiveLocked` до `selectChats`, после нет).
 - Сценарий: два `start` одновременно видят idle; второй заменяет очередь и `runID` первого, часть работы теряется, чат A читается дважды.
 - Исправление:
-  - [ ] После `selectChats` под `m.mu` повторить `hasActiveLocked()` и вернуть `m.job` без изменений.
+  - [x] После `selectChats` под `m.mu` повторить `hasActiveLocked()` и вернуть `m.job` без изменений.
 - Тест: `TestConcurrentChatFullStartKeepsFirstJob`: `list` блокируется на канале, два `start` параллельно; второй возвращает задание первого, `runID` один.
 
 ### W3 (P2). Стартовая синхронизация контактов держит `contactsMu` и lease во время ожидания Telegram
@@ -285,8 +285,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/daemon.go:437–452` (lease и `contactsMu` на всё `syncContacts` с фоновой меткой), `internal/daemon/users.go:149`, `:264`, `:283`, `:327`, `:380`, `:411` (ожидатели той же блокировки, включая `contact list --local`).
 - Сценарий: фоновый `contacts.getContacts` ждёт в фоновой очереди или паузе; `contact list --local` ждёт блокировку до своего таймаута.
 - Исправление:
-  - [ ] Сетевой вызов `syncContacts` выполняется без `contactsMu`; под блокировкой только запись снимка в `store` с проверкой поколения (`contactsGen` растёт при каждой локальной записи контактов; снимок, начатый до роста, не перезаписывает новее).
-  - [ ] `contact list --local` не берёт `contactsMu` вовсе (только чтение `store`).
+  - [x] Сетевой вызов `syncContacts` выполняется без `contactsMu`; под блокировкой только запись снимка в `store` с проверкой поколения (`contactsGen` растёт при каждой локальной записи контактов; снимок, начатый до роста, не перезаписывает новее).
+  - [x] `contact list --local` не берёт `contactsMu` вовсе (только чтение `store`).
 - Тест: `internal/daemon/users_test.go` `TestLocalContactListDuringBackgroundSync`: fake `getContacts` блокируется; `contact list --local` отвечает за 100 мс. До правки ждёт.
 
 ### W4 (P1). `phoneResolveMu` не отменяется и держит слоты RPC
@@ -294,7 +294,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/users.go:184–186` (`sync.Mutex` на весь `ResolvePhone`), объявление `internal/daemon/daemon.go:117`.
 - Сценарий: один `resolvePhone` висит в сети до 120 с; 15 других поисков ждут mutex, их клиенты отключились, слоты RPC заняты, `status` и `shutdown` получают `busy`.
 - Исправление:
-  - [ ] `phoneResolveMu` становится `ctxlock.Lock` (`internal/ctxlock`), ожидание `Acquire(ctx)`.
+  - [x] `phoneResolveMu` становится `ctxlock.Lock` (`internal/ctxlock`), ожидание `Acquire(ctx)`.
 - Тест: `TestPhoneResolveWaitIsCancellable`: первый вызов блокируется в fake `ResolvePhone`, второй с отменённым контекстом выходит за 10 мс. До правки ждёт первого.
 
 ### W5 (P2). Смена окна фоновой загрузки не останавливает текущую загрузку
@@ -302,7 +302,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/background_sync.go:76–80` (`setConfig` не будит loop), `:236–238` (таймер конца окна создаётся один раз), `internal/daemon/settings.go:114–118`, `:159`; контракт `docs/contracts.md:14`, `docs/cli/overview.md:343` (применяется сразу).
 - Сценарий: загрузка с концом окна 20:00; в 11:00 конец меняют на 12:00; загрузка идёт до 20:00.
 - Исправление:
-  - [ ] `setConfig` пишет в канал `cfgChanged` (буфер 1); `runOnce` и ожидание следующего запуска слушают его и пересчитывают конец окна и следующий запуск.
+  - [x] `setConfig` пишет в канал `cfgChanged` (буфер 1); `runOnce` и ожидание следующего запуска слушают его и пересчитывают конец окна и следующий запуск.
 - Тест: `internal/daemon/background_sync_test.go` `TestWindowEndChangeStopsRunningLoad` на fake clock. До правки загрузка идёт после нового конца окна.
 
 ### W6 (P2). Ошибка учёта voice снимает суточный бюджет
@@ -310,8 +310,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_job.go:223–229` (ошибка `VoiceUsage` игнорируется), `:250–252` (ошибка `AddVoiceUsage` только в журнал).
 - Сценарий: временная ошибка SQLite; автоматическая очередь качает сверх `daily_files` и `daily_download_mb`.
 - Исправление:
-  - [ ] Ошибка `VoiceUsage` для неручной задачи ставит паузу `store` очереди (job возвращается без траты попытки, `voiceReleased`), повтор через `voiceIdleInterval`.
-  - [ ] Ошибка `AddVoiceUsage` повторяется 3 раза с паузой 1 с; если не записалось, автоматическая очередь встаёт на паузу до следующей успешной записи (расход держится в памяти worker и дописывается первым).
+  - [x] Ошибка `VoiceUsage` для неручной задачи ставит паузу `store` очереди (job возвращается без траты попытки, `voiceReleased`), повтор через `voiceIdleInterval`.
+  - [x] Ошибка `AddVoiceUsage` повторяется 3 раза с паузой 1 с; если не записалось, автоматическая очередь встаёт на паузу до следующей успешной записи (расход держится в памяти worker и дописывается первым).
 - Тест: `internal/daemon/voice_job_test.go` `TestUsageReadErrorPausesAutomaticQueue`. До правки задача скачивается.
 
 ### W7 (P2). Ручная voice-задача остаётся `queued` после `offline` при выключенной автоматике
@@ -319,8 +319,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_worker.go:324–336` (таймер только при `w.cfg.Enabled`), `:399–402` (возврат в очередь), `internal/daemon/voice_job.go:414–416`; соединение не будит worker: `internal/daemon/connection.go:52`.
 - Сценарий: автоматика выключена, `message transcribe` ставит задачу, перезапуск клиента даёт `offline`; задача ждёт без срока.
 - Исправление:
-  - [ ] `idle` ставит таймер и при выключенной автоматике, если в очереди есть ручная незавершённая задача (`store.HasQueuedVoice(ctx, manual)` или флаг worker).
-  - [ ] Окончание замены клиента и переход в `connected` вызывают `voice.poke()`.
+  - [x] `idle` ставит таймер и при выключенной автоматике, если в очереди есть ручная незавершённая задача (`store.HasQueuedVoice(ctx, manual)` или флаг worker).
+  - [x] Окончание замены клиента и переход в `connected` вызывают `voice.poke()`.
 - Тест: `TestManualJobResumesAfterOffline` на fake clock. До правки задача `queued` после восстановления.
 
 ### W8 (P2, подозрение). Конвертация без предела размера WAV
@@ -328,7 +328,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_job.go:260–268` (без длительности проверка места пропускается), `internal/voice/exec/convert.go:43`.
 - Сценарий (не воспроизведён): маленький файл с долгим звуком пишет большой WAV до таймаута и заполняет диск.
 - Исправление:
-  - [ ] `Convert` передаёт `ffmpeg` предел `-fs <bytes>`: длительность из метаданных × `voiceBytesPerWavSecond` × 1,1, без длительности `max_video_minutes × 60 × voiceBytesPerWavSecond`; перед запуском проверка свободного места на этот предел.
+  - [x] `Convert` передаёт `ffmpeg` предел `-fs <bytes>`: длительность из метаданных × `voiceBytesPerWavSecond` × 1,1, без длительности `max_video_minutes × 60 × voiceBytesPerWavSecond`; перед запуском проверка свободного места на этот предел.
 - Тест: `internal/voice/exec/convert_test.go` проверяет аргументы (`-fs` есть); поведение на диске не тестируем.
 
 ## Поток S4. Запросы, индексы, миграции store.db
@@ -337,9 +337,9 @@ Out of scope (с причиной):
 
 ### D0. Замер на свежей копии живой базы (до кода и перед деплоем)
 
-- [ ] Свежая копия: Daemon не останавливаем; `sqlite3 -readonly ~/.config/tg-cli/db/<profile>/store.db ".backup var/agents/plans/20261212_1711_daemon_hangs_limits_db/store-fresh.db"` (только чтение исходника; нужно ~3 ГБ свободного места плюс 0,3 ГБ на индексы). Профиль берётся из `tg config show`. Копию не коммитим и удаляем в Cleanup.
-- [ ] Харнесс `internal/store/dbbench_test.go` с build tag `dbbench` (как `internal/daemon/speed_test.go` с тегом `speed`): открывает копию из `TG_CLI_DB_COPY` через драйвер проекта, применяет миграции `0018` и `0019` с замером каждой инструкции, печатает время, `page_count` до и после, размер каждого нового индекса из `dbstat`, планы `EXPLAIN QUERY PLAN` горячих запросов (список в D16). `just check` его не запускает. Запуск: `TG_CLI_DB_COPY=$PWD/var/agents/plans/20261212_1711_daemon_hangs_limits_db/store-fresh.db go test -tags dbbench -run TestDBBench -v ./internal/store/`.
-- [ ] Записать в «Run log»: секунды и МиБ каждого индекса, общее время миграций, время `ANALYZE`, рост WAL во время миграции (размер `-wal` после последней инструкции до checkpoint).
+- [x] Свежая копия: Daemon не останавливаем; `sqlite3 -readonly ~/.config/tg-cli/db/<profile>/store.db ".backup var/agents/plans/20261212_1711_daemon_hangs_limits_db/store-fresh.db"` (только чтение исходника; нужно ~3 ГБ свободного места плюс 0,3 ГБ на индексы). Профиль берётся из `tg config show`. Копию не коммитим и удаляем в Cleanup.
+- [x] Харнесс `internal/store/dbbench_test.go` с build tag `dbbench` (как `internal/daemon/speed_test.go` с тегом `speed`): открывает копию из `TG_CLI_DB_COPY` через драйвер проекта, применяет миграции `0018` и `0019` с замером каждой инструкции, печатает время, `page_count` до и после, размер каждого нового индекса из `dbstat`, планы `EXPLAIN QUERY PLAN` горячих запросов (список в D16). `just check` его не запускает. Запуск: `TG_CLI_DB_COPY=$PWD/var/agents/plans/20261212_1711_daemon_hangs_limits_db/store-fresh.db go test -tags dbbench -run TestDBBench -v ./internal/store/`.
+- [x] Записать в «Run log»: секунды и МиБ каждого индекса, общее время миграций, время `ANALYZE`, рост WAL во время миграции (размер `-wal` после последней инструкции до checkpoint).
 - Критерий: общее время `0018` + `0019` + `ANALYZE` не больше 60 с; иначе Q5 решает способ деплоя до слияния S4.
 
 ### D1 (P3, F01). `UPDATE messages SET sender_deleted` делает полный SCAN на каждого удалённого автора
@@ -347,8 +347,8 @@ Out of scope (с причиной):
 - Где: `internal/store/telegram.go:439–445`; вызов внутри транзакции страницы истории `internal/store/sync_state.go:121–125`.
 - Сценарий: страница истории с автором удалённого аккаунта держит единственный writer 0,31–0,45 с на каждую встречу автора, даже когда менять нечего; несколько таких авторов складываются.
 - Исправление:
-  - [ ] `upsertPeopleTx` собирает ID удалённых людей страницы без повторов и делает один `UPDATE messages SET sender_deleted=1 WHERE sender_id IN (...) AND sender_deleted=0` после цикла.
-  - [ ] Миграция `0018`: `CREATE INDEX messages_sender_unmarked_idx ON messages(sender_id) WHERE sender_deleted=0;`
+  - [x] `upsertPeopleTx` собирает ID удалённых людей страницы без повторов и делает один `UPDATE messages SET sender_deleted=1 WHERE sender_id IN (...) AND sender_deleted=0` после цикла.
+  - [x] Миграция `0018`: `CREATE INDEX messages_sender_unmarked_idx ON messages(sender_id) WHERE sender_deleted=0;`
 - Выигрыш (db.md M01): 0,308–0,450 с полного прохода на одно обновление → поиск по индексу (ожидаемо миллисекунды; D0 измеряет).
 - Цена: проход 1,43 млн строк при создании; размер не измерен, сравнимые индексы `messages` 23,4–44,9 МиБ; почти все строки `sender_deleted=0`, поэтому индекс близок к полному по `sender_id`; запись в индекс на каждый insert сообщения и удаление ключа при пометке.
 - Тест: `internal/store/telegram_test.go` `TestDeletedPeopleMarkedOncePerPage`: страница с одним удалённым автором трижды; `UPDATE` выполняется один раз (через счётчик в обёртке tx нельзя: проверяем план `EXPLAIN QUERY PLAN` этого `UPDATE` содержит `messages_sender_unmarked_idx`, до правки `SCAN messages`). Тест плана постоянный: защищает writer от возврата полного прохода.
@@ -358,7 +358,7 @@ Out of scope (с причиной):
 - Где: `internal/store/sync_state.go:204–215`; вызовы `internal/daemon/history_sync.go:598`, `:609`, `:687`, `:699`, `:816`, `history_sync_queue.go:151`, `:218`.
 - Сценарий: загрузка чата 200 000 сообщений читает все строки чата после каждой страницы; суммарная работа растёт квадратично.
 - Исправление (без DDL):
-  - [ ] Два скалярных запроса: `SELECT count(*) FROM messages WHERE chat_id=? AND deleted_at IS NULL` (покрывает `messages_chat_out_idx`) и `SELECT date FROM messages WHERE chat_id=? AND deleted_at IS NULL ORDER BY date, id LIMIT 1` (по `messages_chat_date_id_idx` после D5; до D5 по старому индексу).
+  - [x] Два скалярных запроса: `SELECT count(*) FROM messages WHERE chat_id=? AND deleted_at IS NULL` (покрывает `messages_chat_out_idx`) и `SELECT date FROM messages WHERE chat_id=? AND deleted_at IS NULL ORDER BY date, id LIMIT 1` (по `messages_chat_date_id_idx` после D5; до D5 по старому индексу).
 - Выигрыш (db.md B01, E03): 0,044–0,047 с (первый 1,07 с) → 0,0036–0,0039 с на крупнейшем чате.
 - Цена: без диска и миграции.
 - Тест: существующие тесты `MessageBounds` (`rg -n MessageBounds internal/store/*_test.go`) проверяют значения; новый постоянный тест не нужен. Однократная проверка: план обоих запросов без `SCAN` и без `TEMP B-TREE` в D16.
@@ -368,9 +368,9 @@ Out of scope (с причиной):
 - Где: `internal/store/store.go:94–100` (после миграций нет `optimize`), `internal/vectors/store.go:176–194`; в runtime нет `ANALYZE` и `PRAGMA optimize` (`rg -n 'optimize|ANALYZE' internal` пусто).
 - Сценарий: без `sqlite_stat*` планировщик выбирает индекс модели с temp sort в векторах и полный проход в voice candidates.
 - Исправление:
-  - [ ] `store.Open` и `vectors.Open` после миграций выполняют `PRAGMA optimize=0x10002` на writer (SQLite 3.54.1 в modernc поддерживает флаг; первый запуск без статистики анализирует таблицы, на копии `ANALYZE` 0,84 с для `store` и 0,013 с для `vectors`).
-  - [ ] Метод `DB.Optimize(ctx)` (`PRAGMA optimize`) и такой же у `vectors.Store`; Daemon вызывает их каждые 6 часов из того же цикла, что `pruneEvents` (`internal/daemon/events.go:368`), и после завершения задачи загрузки истории, добавившей больше 10 000 сообщений.
-  - [ ] Решение «Статистика SQLite» записывается в `.agents/decisions/` (см. «Записи журналов»).
+  - [x] `store.Open` и `vectors.Open` после миграций выполняют `PRAGMA optimize=0x10002` на writer (SQLite 3.54.1 в modernc поддерживает флаг; первый запуск без статистики анализирует таблицы, на копии `ANALYZE` 0,84 с для `store` и 0,013 с для `vectors`).
+  - [x] Метод `DB.Optimize(ctx)` (`PRAGMA optimize`) и такой же у `vectors.Store`; Daemon вызывает их каждые 6 часов из того же цикла, что `pruneEvents` (`internal/daemon/events.go:368`), и после завершения задачи загрузки истории, добавившей больше 10 000 сообщений.
+  - [x] Решение «Статистика SQLite» записывается в `.agents/decisions/` (см. «Записи журналов»).
 - Выигрыш (db.md, таблица F03): чтение векторов 0,903–0,915 → 0,103–0,105 с; voice candidates private 0,582–0,584 → 0,073–0,074 с; `ChatsOfMessages` 0,012–0,013 → 0,00069–0,00072 с.
 - Цена: 0,84 с writer при первом старте после деплоя (сокет ждёт), далее `optimize` анализирует только устаревшие таблицы; несколько служебных страниц.
 - Тест: `internal/store/store_test.go` `TestOpenCollectsStatistics`: после `Open` на базе с 1000 сообщений `sqlite_stat1` не пуст. До правки таблицы нет.
@@ -380,7 +380,7 @@ Out of scope (с причиной):
 - Где: `internal/store/web.go:56–64`.
 - Сценарий: форум 48 908 сообщений, 36 топиков: 0,96–1,04 с на открытие списка топиков в `tg web`.
 - Исправление:
-  - [ ] Запрос из db.md T01 (`topics_materialized_rewrite`, приложение db.md строка 1880): `WITH actions AS MATERIALIZED (...)` разворачивает действия топиков на обе связи `topic_id` и `id`, `row_number() OVER (PARTITION BY target ORDER BY id DESC)` выбирает последнее, затем join с агрегатом топиков. Простой CTE без `MATERIALIZED` медленнее (1,67 с), его не брать.
+  - [x] Запрос из db.md T01 (`topics_materialized_rewrite`, приложение db.md строка 1880): `WITH actions AS MATERIALIZED (...)` разворачивает действия топиков на обе связи `topic_id` и `id`, `row_number() OVER (PARTITION BY target ORDER BY id DESC)` выбирает последнее, затем join с агрегатом топиков. Простой CTE без `MATERIALIZED` медленнее (1,67 с), его не брать.
 - Выигрыш: 0,960–1,044 → 0,0669–0,0695 с; `EXCEPT` с прежним результатом 0 строк в обе стороны на форуме `-1002158564507`.
 - Цена: без DDL; temp-память на набор действий форума.
 - Тест: `internal/store/web_test.go` `TestWebTopicsTitlesFromActions`: синтетический форум с `messageActionTopicCreate`, `messageActionTopicEdit` по `id` и по `topic_id`, удалённое действие, топик без названия; ожидаемые названия заданы руками. Тест пишется до правки и проходит на старом SQL (защита эквивалентности), затем на новом.
@@ -390,10 +390,10 @@ Out of scope (с причиной):
 - Где: `internal/store/migrations/0002_schema.sql:60` (`messages_chat_date_idx(chat_id, date DESC)`), представление `chats_state` `0014_sync_gap.sql:21–26` (`ORDER BY m.date, m.id`), `internal/store/overview.go:62–80` (сортировка по `last_message_date` для всех чатов до `LIMIT`), `internal/store/chat_limit.go:128` (граница trim через `OFFSET`), `internal/store/fragment_source.go:35`.
 - Сценарий: overview считает последнюю дату для всех подходящих чатов и сортирует id через temp B-tree; граница trim при keep 190 000 сортирует id.
 - Исправление:
-  - [ ] Миграция `0018`: `DROP INDEX messages_chat_date_idx; CREATE INDEX messages_chat_date_id_idx ON messages(chat_id, date, id);`
-  - [ ] `ChatsOverview`: сначала CTE `page` выбирает `chat_id` страницы по последней дате (одна корреляция на чат), затем полные столбцы `chats_state` только для этих `chat_id`; порядок и состав строк прежние.
-  - [ ] `TrimChatMessages`: граница считается со стороны удаляемых, `ORDER BY date, id LIMIT 1 OFFSET (count - keep)`, когда удаляемых меньше половины; иначе прежняя формула. Точная граница `(date, id)` та же.
-  - [ ] Комментарий `internal/store/fragment_source.go:31` и абзац `docs/contracts.md:162–164` называют новый индекс и стоимость (последняя дата считается для всех видимых чатов, остальные агрегаты для строк страницы).
+  - [x] Миграция `0018`: `DROP INDEX messages_chat_date_idx; CREATE INDEX messages_chat_date_id_idx ON messages(chat_id, date, id);`
+  - [x] `ChatsOverview`: сначала CTE `page` выбирает `chat_id` страницы по последней дате (одна корреляция на чат), затем полные столбцы `chats_state` только для этих `chat_id`; порядок и состав строк прежние.
+  - [x] `TrimChatMessages`: граница считается со стороны удаляемых, `ORDER BY date, id LIMIT 1 OFFSET (count - keep)`, когда удаляемых меньше половины; иначе прежняя формула. Точная граница `(date, id)` та же.
+  - [x] Комментарий `internal/store/fragment_source.go:31` и абзац `docs/contracts.md:162–164` называют новый индекс и стоимость (последняя дата считается для всех видимых чатов, остальные агрегаты для строк страницы).
 - Выигрыш: overview 50 0,041–0,044 с, overview 500 0,065–0,068 с (db.md B06, B07), trim boundary 0,062–0,064 с (B03); после правки не измерено, D0 и D16 снимают.
 - Цена: пересборка индекса, проход 1,43 млн строк с сортировкой; старый индекс 30,94 МиБ, новый больше на столбец `id` (оценка 35–45 МиБ, D0 измеряет); число индексов на `messages` не растёт.
 - Тест: `internal/store/overview_test.go` и `chat_limit_test.go`: существующие тесты значений; добавить случай равных `date` с разными `id` в trim (`TestTrimKeepsExactBoundaryOnEqualDates`), если его нет (`rg -n 'equal|same date' internal/store/chat_limit_test.go`).
@@ -403,8 +403,8 @@ Out of scope (с причиной):
 - Где: `internal/store/voice_sources.go:77–110` (курсор `m.chat_id>? OR (...)`), вызов `internal/daemon/voice_sources.go:134–152`.
 - Сценарий: backfill и проход чатов ищут 3 365 голосовых среди 1,43 млн строк: первая страница 0,084 с, после курсора 0,130 с, личные чаты 0,58 с.
 - Исправление:
-  - [ ] Курсор переписан как `(m.chat_id, m.id) > (?, ?)`; в SQL повторён общий предикат `m.media_type IN ('voice','video_note','video')` рядом с пользовательским подмножеством, чтобы SQLite применил частичный индекс.
-  - [ ] Миграция `0018`: `CREATE INDEX messages_voice_candidates_idx ON messages(chat_id, id, media_type) WHERE deleted_at IS NULL AND out=0 AND media_type IN ('voice','video_note','video');`
+  - [x] Курсор переписан как `(m.chat_id, m.id) > (?, ?)`; в SQL повторён общий предикат `m.media_type IN ('voice','video_note','video')` рядом с пользовательским подмножеством, чтобы SQLite применил частичный индекс.
+  - [x] Миграция `0018`: `CREATE INDEX messages_voice_candidates_idx ON messages(chat_id, id, media_type) WHERE deleted_at IS NULL AND out=0 AND media_type IN ('voice','video_note','video');`
 - Выигрыш: 0,084–0,131 с на страницу и 0,58 с (0,073 после `ANALYZE`) → проход по 58 810 записям индекса; после правки не измерено, D16 снимает.
 - Цена: проход `messages` при создании; индекс на 58 810 строк (живые входящие voice, video_note, video), небольшой; запись только для этих медиа.
 - Тест: существующие тесты `VoiceCandidates` значений; однократная проверка плана в D16 (`USING INDEX messages_voice_candidates_idx`).
@@ -413,7 +413,7 @@ Out of scope (с причиной):
 
 - Где: `internal/daemon/voice_sources.go:143–152` (цикл `EnqueueVoice`), `internal/store/voice_queue.go:139` (begin, SELECT, INSERT или UPDATE, commit на задачу); страница до 500 кандидатов.
 - Исправление:
-  - [ ] `store.EnqueueVoiceBatch(ctx, jobs []VoiceJob, retry bool) ([]VoiceEnqueueOutcome, error)`: одна транзакция на страницу, та же машина состояний приоритета и retry, что у `EnqueueVoice`; `EnqueueVoice` вызывает пакетную версию с одной задачей.
+  - [x] `store.EnqueueVoiceBatch(ctx, jobs []VoiceJob, retry bool) ([]VoiceEnqueueOutcome, error)`: одна транзакция на страницу, та же машина состояний приоритета и retry, что у `EnqueueVoice`; `EnqueueVoice` вызывает пакетную версию с одной задачей.
 - Цена: без DDL; одна транзакция writer на 500 задач вместо 500.
 - Тест: `internal/store/voice_queue_test.go` `TestEnqueueVoiceBatchMatchesSingle`: те же входы по одной и пакетом дают те же строки и исходы (повышение приоритета, `running` не трогается, `retry`).
 
@@ -422,8 +422,8 @@ Out of scope (с причиной):
 - Где: `internal/store/store.go:98` (`backfillTranscribedSearchText(context.Background(), write)`), `internal/store/transcript_text.go:111–145`; сокет `internal/daemon/daemon.go:245` после `store.Open` `daemon.go:221`.
 - Сценарий: число готовых транскрипций растёт с локальным движком; каждый старт читает все и обновляет в одной транзакции до сокета, без отмены.
 - Исправление:
-  - [ ] Маркер `meta.transcript_backfill_version = 1` после успешного прохода; при совпадении версии `Open` пропускает backfill. Изменение текста транскрипции уже обновляет `search_text` в своём пути (`refreshTranscribedSearchText`, проверить `rg -n refreshTranscribedSearchText internal/store`).
-  - [ ] Комментарий `transcript_text.go:110` («few, paid commands») исправлен.
+  - [x] Маркер `meta.transcript_backfill_version = 1` после успешного прохода; при совпадении версии `Open` пропускает backfill. Изменение текста транскрипции уже обновляет `search_text` в своём пути (`refreshTranscribedSearchText`, проверить `rg -n refreshTranscribedSearchText internal/store`).
+  - [x] Комментарий `transcript_text.go:110` («few, paid commands») исправлен.
 - Выигрыш: сейчас 365 транскрипций, список 0,0009 с; выигрыш растёт с очередью.
 - Тест: `internal/store/transcript_text_test.go` `TestTranscriptBackfillRunsOnce`: второй `Open` не меняет `search_text`, испорченный вручную после первого (до правки чинит, то есть проход идёт).
 
@@ -431,8 +431,8 @@ Out of scope (с причиной):
 
 - Где: `internal/store/telegram.go:175`, `:187`; индексы `0002_schema.sql:18`, `:35`.
 - Исправление:
-  - [ ] Миграция `0019`: `DROP INDEX chats_username_idx; CREATE INDEX chats_username_lower_idx ON chats(lower(username), id); DROP INDEX people_username_idx; CREATE INDEX people_username_lower_idx ON people(lower(username), id);`
-  - [ ] Перед удалением старых индексов: `rg -n 'username' internal/store/*.go` и планы всех запросов с `username` в D16; если запрос с `username=?` без `lower` найден, старый индекс остаётся.
+  - [x] Миграция `0019`: `DROP INDEX chats_username_idx; CREATE INDEX chats_username_lower_idx ON chats(lower(username), id); DROP INDEX people_username_idx; CREATE INDEX people_username_lower_idx ON people(lower(username), id);`
+  - [x] Перед удалением старых индексов: `rg -n 'username' internal/store/*.go` и планы всех запросов с `username` в D16; если запрос с `username=?` без `lower` найден, старый индекс остаётся.
 - Выигрыш: people 0,0017–0,0019 с, chats 0,0001 с → поиск по индексу. Малый, но в горячем пути разрешения `@username`.
 - Цена: 1 320 и 24 146 строк, индексы сейчас 32 КиБ и 452 КиБ.
 - Тест: однократная проверка плана в D16.
@@ -442,14 +442,14 @@ Out of scope (с причиной):
 - Где: `internal/store/folders.go:115–135` (`SELECT title FROM chats WHERE id=?` на каждого peer внутри цикла `rows`).
 - Сценарий: 4 одновременных `folder list` занимают все 4 соединения чтения внешними `rows` и ждут внутренних запросов (подозрение S01, не воспроизведено); 381 запрос на 12 папок.
 - Исправление:
-  - [ ] Сначала прочитать все папки и закрыть `rows`, собрать уникальные `id`, затем один `SELECT id,title FROM chats WHERE id IN (...)` пачками по 500.
+  - [x] Сначала прочитать все папки и закрыть `rows`, собрать уникальные `id`, затем один `SELECT id,title FROM chats WHERE id IN (...)` пачками по 500.
 - Тест: `internal/store/folders_test.go` `TestFoldersWithFourConcurrentReaders`: пул чтения 4, 8 параллельных `Folders` завершаются за 2 с. До правки (если S01 верна) висят до таймаута; если тест проходит и до правки, его не сохраняем, правка остаётся ради N+1.
 
 ### D11 (P3, F15, store.md 6). Очистка events одной транзакцией по всему журналу
 
 - Где: `internal/store/events.go:148–176` (`DELETE ... WHERE created_at<? OR id NOT IN (SELECT ... LIMIT ?)`), запуск каждый час `internal/daemon/events.go:368–372`; обработчик живого события ждёт writer не больше 2 с (`internal/daemon/events.go:15`, `:58`).
 - Исправление:
-  - [ ] Граница `id` вычисляется один раз (`SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET keep-1`), удаление двумя запросами `created_at < ?` (по `events_created_at_idx`) и `id < boundary` (по PK), пачками по 1000 строк, каждая пачка своя транзакция; `events.high_water` пишется в первой пачке. `keep = 0` и пустой журнал обработаны.
+  - [x] Граница `id` вычисляется один раз (`SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET keep-1`), удаление двумя запросами `created_at < ?` (по `events_created_at_idx`) и `id < boundary` (по PK), пачками по 1000 строк, каждая пачка своя транзакция; `events.high_water` пишется в первой пачке. `keep = 0` и пустой журнал обработаны.
 - Выигрыш: проверка условия 0,028–0,031 с (первый 0,16 с) при 45 987 событиях; главное: writer не держится дольше одной пачки.
 - Тест: существующие тесты `PruneEvents` значений; добавить `TestPruneEventsKeepZeroAndEmpty`, если таких случаев нет.
 
@@ -457,8 +457,8 @@ Out of scope (с причиной):
 
 - Где: `internal/store/voice_list.go:71`, `:100`; `0012_voice.sql:34`.
 - Исправление:
-  - [ ] Миграция `0019`: `CREATE INDEX voice_queue_enqueued_idx ON voice_queue(enqueued_at);`
-  - [ ] Курсор переписан на `(enqueued_at, rowid) < (?, ?)`; публичный формат курсора `<enqueued_at>:<rowid>` в base64url не меняется.
+  - [x] Миграция `0019`: `CREATE INDEX voice_queue_enqueued_idx ON voice_queue(enqueued_at);`
+  - [x] Курсор переписан на `(enqueued_at, rowid) < (?, ?)`; публичный формат курсора `<enqueued_at>:<rowid>` в base64url не меняется.
 - Цена: 382 задачи, маленький индекс; обновляется при retry.
 - Тест: существующие тесты `voice list` курсора; план в D16.
 
@@ -466,7 +466,7 @@ Out of scope (с причиной):
 
 - Где: `internal/store/fragment_source.go:32–60`.
 - Исправление (для V1):
-  - [ ] Новый метод `MessagesForFragmentsChat(ctx, filter, chatID, after FragmentCursor, limit int) ([]FragmentMessage, FragmentCursor, error)` с порядком `(date, id)` внутри чата по `messages_chat_date_id_idx`; метод `FragmentChats(ctx, filter) ([]int64, error)`: видимые чаты с текстом. Старый метод удаляется после V1.
+  - [x] Новый метод `MessagesForFragmentsChat(ctx, filter, chatID, after FragmentCursor, limit int) ([]FragmentMessage, FragmentCursor, error)` с порядком `(date, id)` внутри чата по `messages_chat_date_id_idx`; метод `FragmentChats(ctx, filter) ([]int64, error)`: видимые чаты с текстом. Старый метод удаляется после V1.
 - Выигрыш (db.md B12, B13): полный проход 1,18–1,21 с и 1 315 007 строк (310,6 МБ текста) за раз → один чат 0,12 с на крупнейшем, память по странице.
 - Тест: `internal/store/fragment_source_test.go` `TestFragmentPagesMatchFullRead`: синтетические 3 чата с равными датами; склейка страниц по 7 строк равна прежнему полному чтению.
 
@@ -474,23 +474,23 @@ Out of scope (с причиной):
 
 - Где: в runtime нет checkpoint, `internal/store/maintenance.go:36` (`TRUNCATE` только при переносе базы).
 - Исправление:
-  - [ ] В часовом цикле `pruneEvents` (`internal/daemon/events.go:368`) `PRAGMA wal_checkpoint(PASSIVE)` для `store` и `vectors`; размер `-wal` в байтах пишется в `daemon status` блок `database` (если блока нет, в журнал Info раз в час: `wal_bytes`).
+  - [x] В часовом цикле `pruneEvents` (`internal/daemon/events.go:368`) `PRAGMA wal_checkpoint(PASSIVE)` для `store` и `vectors`; размер `-wal` в байтах пишется в `daemon status` блок `database` (если блока нет, в журнал Info раз в час: `wal_bytes`).
 - Тест: однократная проверка; постоянный тест не нужен (контракт не меняется, если выбран журнал). Если выбран `daemon status`, поле добавляется в `tg schema` и `docs/cli/`; рекомендация: только журнал.
 
 ### D15 (P3, F12). Двойной вызов `tg_stem` на каждый insert
 
 - Где: `internal/store/migrations/0011_stem_fts.sql:16–24`.
 - Исправление:
-  - [ ] Миграция `0019`: пересоздать `messages_stem_ai` и `messages_stem_au`, где вставка в `messages_stem_fts` берёт `(SELECT stem_text FROM messages WHERE rowid = new.rowid)` после `UPDATE`, а не второй `tg_stem(new.search_text)`. Правила нормализации не меняются, FTS не перестраивается.
-  - [ ] Замер в харнессе D0: вставка 10 000 сообщений до и после; если выигрыш меньше 5%, шаг отменяется (`- [-]` с причиной), `0019` остаётся без триггеров.
+  - [x] Миграция `0019`: пересоздать `messages_stem_ai` и `messages_stem_au`, где вставка в `messages_stem_fts` берёт `(SELECT stem_text FROM messages WHERE rowid = new.rowid)` после `UPDATE`, а не второй `tg_stem(new.search_text)`. Правила нормализации не меняются, FTS не перестраивается.
+  - [x] Замер в харнессе D0: вставка 10 000 сообщений до и после; если выигрыш меньше 5%, шаг отменяется (`- [-]` с причиной), `0019` остаётся без триггеров.
 - Тест: существующие тесты stem-поиска (`rg -n stem internal/store/*_test.go`) проходят; поиск по стему после insert и после update текста находит сообщение.
 
 ### D16. Сверка планов и результатов на копии
 
-- [ ] Харнесс D0 печатает `EXPLAIN QUERY PLAN` и время для: `MessageBounds` (оба запроса), `UPDATE sender_deleted`, overview 50 и 500, trim boundary, `WebTopics` на форуме, voice candidates (обычные, после курсора, личные), `voice list` с состоянием и без, поиск по `@username` в chats и people, `MessagesForFragmentsChat` на крупнейшем чате, чтение группы векторов.
-- [ ] Для каждого переписанного запроса: результат нового SQL `EXCEPT` старого и наоборот на копии дают 0 строк.
-- [ ] Ожидание: ни одного `SCAN messages` и `USE TEMP B-TREE FOR ORDER BY` в этих планах, кроме `WebTopics` (temp на материализованные действия допустим).
-- [ ] Числа записаны в «Run log» рядом с исходными из «Known facts».
+- [x] Харнесс D0 печатает `EXPLAIN QUERY PLAN` и время для: `MessageBounds` (оба запроса), `UPDATE sender_deleted`, overview 50 и 500, trim boundary, `WebTopics` на форуме, voice candidates (обычные, после курсора, личные), `voice list` с состоянием и без, поиск по `@username` в chats и people, `MessagesForFragmentsChat` на крупнейшем чате, чтение группы векторов.
+- [x] Для каждого переписанного запроса: результат нового SQL `EXCEPT` старого и наоборот на копии дают 0 строк.
+- [x] Ожидание: ни одного `SCAN messages` и `USE TEMP B-TREE FOR ORDER BY` в этих планах, кроме `WebTopics` (temp на материализованные действия допустим).
+- [x] Числа записаны в «Run log» рядом с исходными из «Known facts».
 
 ## Поток S5. Семантический индекс и векторы: память
 

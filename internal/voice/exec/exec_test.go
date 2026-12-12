@@ -40,14 +40,14 @@ func TestExecConvertArgumentsAndWorkingDirectory(t *testing.T) {
 	stub := script(t, lastArg+`printf '%s\n' "$@" > "$last.args"; pwd > "$last.cwd"; echo wav > "$last"`+"\n")
 	in := filepath.Join(t.TempDir(), "in.ogg")
 	out := wavPath(t)
-	if err := Convert(context.Background(), stub, in, out, 0); err != nil {
+	if err := Convert(context.Background(), stub, in, out, 0, 12345); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(out + ".args")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"-nostdin", "-v", "error", "-y", "-i", in, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", out}
+	want := []string{"-nostdin", "-v", "error", "-y", "-i", in, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-fs", "12345", out}
 	if got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ffmpeg args = %q, want %q", got, want)
 	}
@@ -64,7 +64,7 @@ func TestExecConvertArgumentsAndWorkingDirectory(t *testing.T) {
 }
 
 func TestExecConvertSpecIsFixed(t *testing.T) {
-	s := convertSpec("/usr/bin/ffmpeg", "/a/in.ogg", "/a/out.wav", time.Minute)
+	s := convertSpec("/usr/bin/ffmpeg", "/a/in.ogg", "/a/out.wav", time.Minute, 12345)
 	if len(s.env) != 0 {
 		t.Errorf("ffmpeg environment = %v, want empty", s.env)
 	}
@@ -82,7 +82,7 @@ func TestExecConvertRejectsBadArguments(t *testing.T) {
 		"not a wav":       {"/bin/true", abs + ".ogg", abs + ".mp3"},
 	}
 	for name, c := range cases {
-		if err := Convert(context.Background(), c[0], c[1], c[2], 0); err == nil {
+		if err := Convert(context.Background(), c[0], c[1], c[2], 0, 12345); err == nil {
 			t.Errorf("%s: Convert succeeded", name)
 		}
 	}
@@ -90,7 +90,7 @@ func TestExecConvertRejectsBadArguments(t *testing.T) {
 
 func TestExecConvertWithoutOutputIsAnError(t *testing.T) {
 	stub := script(t, "exit 0\n")
-	err := Convert(context.Background(), stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 0)
+	err := Convert(context.Background(), stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 0, 12345)
 	if err == nil || !strings.Contains(err.Error(), "no output file") {
 		t.Fatalf("error = %v", err)
 	}
@@ -104,7 +104,7 @@ echo "Output `+out+` (/Users/someone/private dir/file.wav) failed" >&2
 head -c 3000 /dev/zero | tr '\0' 'x' >&2
 exit 1
 `)
-	err := Convert(context.Background(), stub, in, out, 0)
+	err := Convert(context.Background(), stub, in, out, 0, 12345)
 	if !errors.Is(err, ErrExit) {
 		t.Fatalf("error = %v, want ErrExit", err)
 	}
@@ -136,7 +136,7 @@ func TestExecConvertTellsAFileWithoutAudioFromABrokenOne(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub := script(t, "cat >&2 <<'EOT'\n"+stderr+"\nEOT\nexit 1\n")
-			err := Convert(context.Background(), stub, in, wavPath(t), 0)
+			err := Convert(context.Background(), stub, in, wavPath(t), 0, 12345)
 			if !errors.Is(err, ErrNoAudio) || !errors.Is(err, ErrExit) {
 				t.Fatalf("error = %v, want ErrNoAudio and ErrExit", err)
 			}
@@ -152,7 +152,7 @@ func TestExecConvertTellsAFileWithoutAudioFromABrokenOne(t *testing.T) {
 		"success but odd": `echo "Output file does not contain any stream" >&2` + "\n" + lastArg + `echo wav > "$last"` + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := Convert(context.Background(), script(t, body), in, wavPath(t), 0)
+			err := Convert(context.Background(), script(t, body), in, wavPath(t), 0, 12345)
 			if errors.Is(err, ErrNoAudio) {
 				t.Fatalf("error = %v, must not be ErrNoAudio", err)
 			}
@@ -170,7 +170,7 @@ func TestExecConvertTimeoutKillsProcessGroup(t *testing.T) {
 	// The shell starts a child that holds the pipes; killing only the shell would hang Wait.
 	stub := script(t, "sleep 60 &\nsleep 60\n")
 	start := time.Now()
-	err := Convert(context.Background(), stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 200*time.Millisecond)
+	err := Convert(context.Background(), stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 200*time.Millisecond, 12345)
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("error = %v, want ErrTimeout", err)
 	}
@@ -183,7 +183,7 @@ func TestExecRunStopsOnParentCancel(t *testing.T) {
 	stub := script(t, "sleep 60\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
-	err := Convert(ctx, stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), time.Hour)
+	err := Convert(ctx, stub, filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), time.Hour, 12345)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrTimeout) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
@@ -191,7 +191,7 @@ func TestExecRunStopsOnParentCancel(t *testing.T) {
 
 func TestExecRunMissingProgram(t *testing.T) {
 	err := Convert(context.Background(), filepath.Join(t.TempDir(), "no-such-ffmpeg"),
-		filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 0)
+		filepath.Join(t.TempDir(), "in.ogg"), wavPath(t), 0, 12345)
 	if err == nil || errors.Is(err, ErrExit) || errors.Is(err, ErrTimeout) {
 		t.Fatalf("error = %v, want a start failure", err)
 	}

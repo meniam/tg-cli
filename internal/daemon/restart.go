@@ -110,6 +110,7 @@ type clientSupervisor struct {
 	ignoreExit func() bool
 	onFailure  func() bool
 	onReady    func()
+	onReplaced func()
 	grace      time.Duration
 	current    *clientRun
 	initial    *clientRun
@@ -190,6 +191,9 @@ func (s *clientSupervisor) restart(ctx context.Context) error {
 		s.mu.Unlock()
 		if err == nil {
 			s.watch(next)
+			if s.onReplaced != nil {
+				s.onReplaced()
+			}
 		}
 		return err
 	})

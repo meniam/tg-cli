@@ -18,6 +18,7 @@ import (
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
+	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/tgtest/cluster"
@@ -586,4 +587,64 @@ func TestUploadLongFloodStopsBeforeSend(t *testing.T) {
 	if !errors.As(err, &rpcErr) || rpcErr.Code != rpc.CodeFloodWait || sends.Load() != 0 || calls.Load() == 0 || active.Load() != 0 || len(tr.slots) != 0 {
 		t.Fatalf("err=%v sends=%d calls=%d active=%d slots=%d", err, sends.Load(), calls.Load(), active.Load(), len(tr.slots))
 	}
+}
+
+func TestFilePartFloodRetriesAreBounded(t *testing.T) {
+	for _, tc := range []struct {
+		seconds, calls int
+		waited         time.Duration
+	}{{1, 6, 5 * time.Second}, {6, 4, 18 * time.Second}} {
+		t.Run(fmt.Sprint(tc.seconds), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				calls := 0
+				f := fileInvoker{autoWait: 10 * time.Second, next: writeInvoker(func(context.Context, bin.Encoder, bin.Decoder) error {
+					calls++
+					return tgerr.New(420, fmt.Sprintf("FLOOD_WAIT_%d", tc.seconds))
+				})}
+				start := time.Now()
+				err := f.Invoke(ctx, &tg.UploadGetFileRequest{Limit: 4096}, nil)
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != rpc.CodeFloodWait || calls != tc.calls || time.Since(start) != tc.waited {
+					t.Fatalf("err=%v calls=%d waited=%s", err, calls, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestFilePartTimeoutIsBounded(t *testing.T) {
+	for _, name := range []string{tg.ErrTimeout, "TIMEOUT"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				f := fileInvoker{next: writeInvoker(func(context.Context, bin.Encoder, bin.Decoder) error {
+					calls++
+					// Bound the old downloader loop without a wall-clock hang.
+					if calls > 3 {
+						return errors.New("unbounded timeout retries")
+					}
+					return tgerr.New(500, name)
+				})}
+				start := time.Now()
+				_, err := downloader.NewDownloader().WithPartSize(4096).Download(tg.NewClient(f), &tg.InputPhotoFileLocation{ID: 1}).WithSize(4096).WithThreads(1).Parallel(context.Background(), &audit10WriterAt{})
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != rpc.CodeTelegram || re.Message != "file part timed out" || calls != 3 || time.Since(start) != 3*time.Second {
+					t.Fatalf("err=%v calls=%d waited=%s", err, calls, time.Since(start))
+				}
+			})
+		})
+	}
+	t.Run("cancellation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(500*time.Millisecond, cancel)
+			f := fileInvoker{next: writeInvoker(func(context.Context, bin.Encoder, bin.Decoder) error { return tgerr.New(500, tg.ErrTimeout) })}
+			if err := f.Invoke(ctx, &tg.UploadGetFileRequest{Limit: 4096}, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error=%v", err)
+			}
+		})
+	})
 }

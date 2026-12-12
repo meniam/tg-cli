@@ -95,6 +95,10 @@ func Open(path string) (*DB, error) {
 		write.Close()
 		return nil, err
 	}
+	if _, err := write.Exec(`PRAGMA optimize=0x10002`); err != nil {
+		write.Close()
+		return nil, fmt.Errorf("optimize database: %w", err)
+	}
 	if err := backfillTranscribedSearchText(context.Background(), write); err != nil {
 		write.Close()
 		return nil, err
@@ -197,6 +201,14 @@ func applyMigrations(db *sql.DB, migrations []migration) error {
 
 // Path returns the database file path supplied to Open.
 func (db *DB) Path() string { return db.path }
+
+// Optimize refreshes SQLite planner statistics when needed.
+func (db *DB) Optimize(ctx context.Context) error {
+	if _, err := db.write.ExecContext(ctx, `PRAGMA optimize`); err != nil {
+		return fmt.Errorf("optimize database: %w", err)
+	}
+	return nil
+}
 
 // Version returns the applied migration version.
 func (db *DB) Version() (int, error) {
