@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -61,7 +62,10 @@ func (e *fakeEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 	call := e.embedCalls
 	block, hook, err, failOn := e.block, e.beforeEmbed, e.embedErr, e.failOnCall
 	e.mu.Unlock()
-	e.entered <- struct{}{}
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
 	if hook != nil {
 		hook()
 	}
@@ -96,7 +100,7 @@ func (e *fakeEmbedder) set(f func(*fakeEmbedder)) {
 }
 
 type semanticFixture struct {
-	t          *testing.T
+	t          testing.TB
 	d          *daemon
 	db         *store.DB
 	vec        *vectors.Store
@@ -109,7 +113,7 @@ type semanticFixture struct {
 	root       context.Context
 }
 
-func newSemanticFixture(t *testing.T) *semanticFixture {
+func newSemanticFixture(t testing.TB) *semanticFixture {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := storetest.Open(filepath.Join(dir, "store.db"))
@@ -732,7 +736,7 @@ func TestPerChatPassMatchesFullPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frags, _ := fragmentsOf(msgs)
+	frags, _ := cutPage(msgs, true, 0)
 	want := make(map[vectors.Key]fragment, len(frags))
 	for _, frag := range frags {
 		want[frag.key()] = frag
@@ -797,5 +801,176 @@ func TestIndexerSkipsChatClosedDuringInfo(t *testing.T) {
 	_, _, texts := f.emb.counts()
 	if texts != 0 {
 		t.Fatalf("sent %d texts of closed chat", texts)
+	}
+}
+
+func BenchmarkIndexAppend500k(b *testing.B) {
+	f := newSemanticFixture(b)
+
+	start := semanticT0.Add(-510000 * time.Minute).Unix()
+	for i := 0; i < 500000; i += 5000 {
+		batch := make([]store.Message, 5000)
+		for j := range batch {
+			id := i + j + 1
+			batch[j] = store.Message{ChatID: 1, ID: id, Date: start + int64(id)*60, Text: "hello", Raw: []byte("{}")}
+		}
+		if err := f.db.UpsertMessages(b.Context(), batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if st := f.run(); st.State != rpc.SemanticIndexIdle || st.Reason != "" {
+		b.Fatal(st)
+	}
+	id := 500000
+	for _, mode := range []string{"full", "tail"} {
+		b.Run(mode, func(b *testing.B) {
+			for b.Loop() {
+				id++
+				m := store.Message{ChatID: 1, ID: id, Date: start + int64(id)*60, Text: "hello", Raw: []byte("{}")}
+				if err := f.db.UpsertMessages(b.Context(), []store.Message{m}); err != nil {
+					b.Fatal(err)
+				}
+				if mode == "full" {
+					f.x.trigger(1)
+				} else {
+					f.x.triggerSince(m.Date, 1)
+				}
+				if st := f.run(); st.State != rpc.SemanticIndexIdle || st.Reason != "" {
+					b.Fatal(st)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkHybridSearch measures end-to-end search with a fixed local model delay.
+func BenchmarkHybridSearch(b *testing.B) {
+	f := newSemanticFixture(b)
+	f.x.cfg.Batch = 500
+	f.seed(1, 1, semanticT0.Add(-48*time.Hour), 2000)
+	if st := f.run(); st.State != rpc.SemanticIndexIdle || st.Reason != "" {
+		b.Fatal(st)
+	}
+	f.emb.beforeEmbed = func() { time.Sleep(5 * time.Millisecond) }
+
+	for _, n := range []int{20, 100} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			params := []byte(fmt.Sprintf(`{"query":"слово","limit":%d}`, n))
+			for b.Loop() {
+				got, err := f.d.searchSemantic(b.Context(), params)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if res := got.(rpc.SemanticSearchResult); len(res.Fragments) != n || res.VectorSkipped != "" {
+					b.Fatalf("got %d, skip %q", len(res.Fragments), res.VectorSkipped)
+				}
+			}
+		})
+	}
+}
+
+func TestIndexAppendsPreserveOverlapAndDeferredChanges(t *testing.T) {
+	f := newSemanticFixture(t)
+	ctx := t.Context()
+	start := semanticT0.Add(-20 * time.Minute)
+	f.seed(1, 1, start, 15)
+	f.run()
+	for id := 16; id <= 19; id++ {
+		m := store.Message{ChatID: 1, ID: id, Date: start.Add(time.Duration(id-1) * time.Minute).Unix(), Text: messageText(id, ""), Raw: []byte("{}")}
+		changes, err := f.db.UpsertMessagesTracked(ctx, []store.Message{m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.x.triggerSince(changes[1], 1)
+		if st := f.run(); st.Total != 2 || st.Indexed != 2 || st.Reason != "" {
+			t.Fatalf("append %d: %+v", id, st)
+		}
+	}
+	f.clock.AdvanceTo(semanticT0.Add(time.Hour))
+	f.run()
+	before := f.list()
+	f.x.trigger(1)
+	if st := f.run(); st.Embedded != 0 || st.Removed != 0 || st.Total != 2 {
+		t.Fatal(st)
+	}
+	if len(before) != 2 || before[0].LastID != 12 || before[1].FirstID != 12 || before[1].LastID != 19 {
+		t.Fatalf("lost overlap or deferred append: %+v", before)
+	}
+}
+
+func TestIndexAppendAfterDelayedReplyMatchesFullPass(t *testing.T) {
+	f := newSemanticFixture(t)
+	ctx := t.Context()
+	var msgs []store.Message
+	for i, n := range []int{1300, 150, 120, 120} {
+		at := semanticT0.Add(-48*time.Hour).Unix() + int64(i)
+		if i >= 2 {
+			at += 25 * 3600
+		}
+		m := store.Message{ChatID: 1, ID: i + 1, Date: at, Text: strings.Repeat("x", n), Raw: []byte("{}")}
+		if i == 2 {
+			one := int64(1)
+			m.ReplyTo = &one
+		}
+		msgs = append(msgs, m)
+	}
+	for _, b := range [][]store.Message{msgs[:3], msgs[3:]} {
+		d, err := f.db.UpsertMessagesTracked(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.x.triggerSince(d[1], 1)
+		if st := f.run(); st.Reason != "" {
+			t.Fatal(st)
+		}
+	}
+	got := f.list()
+	f.x.trigger(1)
+	f.run()
+	want := f.list()
+	if len(got) != 2 || got[1].FirstID != 2 || got[1].LastID != 4 || !slices.Equal(got, want) {
+		t.Errorf("append != full: %v vs %v", got, want)
+	}
+}
+
+func TestIndexRefreshesTopicWithoutEmbedding(t *testing.T) {
+	f := newSemanticFixture(t)
+	topic := int64(8)
+	m := store.Message{ChatID: 1, ID: 44, Date: semanticT0.Add(-2 * time.Hour).Unix(), Text: strings.Repeat("x", 240), Raw: []byte("{}")}
+	for _, p := range []*int64{nil, &topic} {
+		m.TopicID = p
+		d, err := f.db.UpsertMessagesTracked(t.Context(), []store.Message{m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.x.triggerSince(d[1], 1)
+		f.run()
+	}
+	if _, _, texts := f.emb.counts(); texts != 1 {
+		t.Fatalf("embedded %d texts", texts)
+	}
+	a := f.list()[0]
+	s, err := f.db.FragmentText(t.Context(), 1, a.TopicID, a.FirstID, a.LastID, 1500)
+	if err != nil || s == "" {
+		t.Errorf("stored topic=%d want 8, rendered length=%d err=%v", a.TopicID, len(s), err)
+	}
+}
+
+func TestIndexRemovesStaleKeysWhenEmbeddingFails(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.seedTwoConversations()
+	f.run()
+	if _, err := f.db.MarkMessagesDeleted(t.Context(), 1, []int{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	f.edit(1, 11, semanticT0.Add(-3*time.Hour), messageText(11, "edited"))
+	f.emb.set(func(e *fakeEmbedder) { e.embedErr = embed.ErrUnavailable })
+	st := f.run()
+	if st.State != rpc.SemanticIndexUnavailable || len(f.list()) != 0 {
+		t.Fatalf("stale fragments after failure: %+v, %v", st, f.list())
+	}
+	f.emb.set(func(e *fakeEmbedder) { e.embedErr = nil })
+	if retry := f.run(); retry.Indexed != 1 || retry.Total != 1 || len(f.list()) != 1 {
+		t.Fatal(retry)
 	}
 }

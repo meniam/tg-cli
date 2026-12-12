@@ -600,19 +600,24 @@ func (m *historySyncManager) runTask(task *historySyncTask) {
 		} else {
 			m.recordPage(task, nil, 0)
 		}
-		if task.depth.active() {
-			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID)
+		if task.hadGap && task.depth.Messages > 0 {
+			if loaded >= task.depth.Messages {
+				m.finishDepth(task)
+				return
+			}
+		} else if task.depth.active() {
+			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID, task.depth.Messages)
 			if err != nil {
 				fail(err)
 				return
 			}
-			if task.hadGap && task.depth.Messages > 0 && loaded >= task.depth.Messages || (!task.hadGap || task.depth.Messages == 0) && task.depth.satisfied(count, oldest) {
+			if task.depth.satisfied(count, oldest) {
 				m.finishDepth(task)
 				return
 			}
 		} else if limit := m.d.historyLimitFor(ctx, task.ChatID); limit.Messages > 0 || limit.Since > 0 {
 			// A full load: a limit of the settings ends it like the first message does.
-			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID)
+			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID, limit.Messages)
 			if err != nil {
 				fail(err)
 				return
@@ -691,7 +696,7 @@ func (m *historySyncManager) passGapPage(ctx context.Context, task *historySyncT
 			return true
 		}
 		if task.depth.Since > 0 {
-			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID)
+			count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID, task.depth.Messages)
 			if err != nil {
 				fail(err)
 				return true
@@ -703,7 +708,7 @@ func (m *historySyncManager) passGapPage(ctx context.Context, task *historySyncT
 		} else if !task.depth.active() {
 			limit := m.d.historyLimitFor(ctx, task.ChatID)
 			if limit.Messages > 0 || limit.Since > 0 {
-				count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID)
+				count, oldest, err := m.d.store.MessageBounds(ctx, task.ChatID, limit.Messages)
 				if err != nil {
 					fail(err)
 					return true
@@ -820,7 +825,7 @@ func (d *daemon) historySyncStart(ctx context.Context, params json.RawMessage) (
 	}
 	depthMet := false
 	if depth.active() && !progress.Complete && progress.GapFrom == nil {
-		count, oldest, err := d.store.MessageBounds(ctx, chatID)
+		count, oldest, err := d.store.MessageBounds(ctx, chatID, depth.Messages)
 		if err != nil {
 			return nil, err
 		}

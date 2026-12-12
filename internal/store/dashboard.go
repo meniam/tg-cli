@@ -62,7 +62,7 @@ func (db *DB) DashboardStats(ctx context.Context, filter ChatFilter, eventsSince
 	WHERE m.deleted_at IS NULL`+cond, args...).Scan(&out.Messages); err != nil {
 		return out, fmt.Errorf("count messages: %w", err)
 	}
-	if err := db.read.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(created_at >= ?), 0) FROM events`, eventsSince.Unix()).Scan(&out.EventsTotal, &out.EventsSince); err != nil {
+	if err := db.read.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM events WHERE created_at >= ?)`, eventsSince.Unix()).Scan(&out.EventsTotal, &out.EventsSince); err != nil {
 		return out, fmt.Errorf("count events: %w", err)
 	}
 	return out, nil

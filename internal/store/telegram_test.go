@@ -374,3 +374,32 @@ func TestConcurrentMessageUpserts(t *testing.T) {
 		t.Errorf("parallel messages=%d, want 2", n)
 	}
 }
+
+func TestTrackedMessageChangesAcrossBatches(t *testing.T) {
+	db := openTestDB(t)
+	msgs := make([]Message, 501)
+	for i := range msgs {
+		msgs[i] = Message{ChatID: 1, ID: i + 1, Date: int64(i + 1), Text: "hello", Raw: raw("{}")}
+	}
+	ctx := t.Context()
+	setClock(db, 100)
+	if err := db.UpsertMessages(ctx, msgs); err != nil {
+		t.Fatal(err)
+	}
+	setClock(db, 200)
+	msgs[0].Pinned = boolPtr(true)
+	changed, err := db.UpsertMessagesTracked(ctx, msgs)
+	if err != nil || len(changed) != 0 {
+		t.Fatalf("metadata invalidated fragments: %v %v", changed, err)
+	}
+	m, err := db.GetMessage(ctx, 1, 501)
+	if err != nil || m.FirstSeenAt != 100 || m.LastSeenAt != 200 {
+		t.Fatalf("repeat: %+v %v", m, err)
+	}
+	msgs[250].Date = 700
+	msgs[500].Text = "edited"
+	changed, err = db.UpsertMessagesTracked(ctx, msgs)
+	if err != nil || changed[1] != 251 {
+		t.Fatalf("expected earliest old date, got %v %v", changed, err)
+	}
+}

@@ -71,37 +71,65 @@ func toWordMatches(leg []messageCandidate) []WordMatch {
 // ellipsis as the last one when it was cut. It is empty if no message is left.
 // It does no access check: the caller passes only chats it may show.
 func (db *DB) FragmentText(ctx context.Context, chatID, topicID, firstID, lastID int64, maxRunes int) (string, error) {
-	rows, err := db.read.QueryContext(ctx, `SELECT m.text,COALESCE(t.text,'') FROM messages m`+transcriptJoin+` WHERE m.chat_id=? AND m.id BETWEEN ? AND ? AND COALESCE(m.topic_id,0)=? AND m.deleted_at IS NULL AND m.service IS NULL AND (m.text<>'' OR t.text IS NOT NULL) ORDER BY m.date,m.id`, chatID, firstID, lastID, topicID)
+	texts, err := db.FragmentTexts(ctx, []FragmentRange{{chatID, topicID, firstID, lastID}}, maxRunes)
 	if err != nil {
 		return "", err
 	}
+	return texts[0], nil
+}
+
+// FragmentRange selects one already authorized search result.
+type FragmentRange struct{ ChatID, TopicID, FirstID, LastID int64 }
+
+// FragmentTexts keeps input order, including overlapping ranges and empty hits.
+func (db *DB) FragmentTexts(ctx context.Context, ranges []FragmentRange, maxRunes int) ([]string, error) {
+	out := make([]string, len(ranges))
+	if len(ranges) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ranges)*5)
+	for i, r := range ranges {
+		args = append(args, i, r.ChatID, r.TopicID, r.FirstID, r.LastID)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?),", len(ranges)), ",")
+	rows, err := db.read.QueryContext(ctx, `WITH hits(pos,chat,topic,lo,hi) AS (VALUES `+values+`)
+ SELECT h.pos,m.text,COALESCE(t.text,'') FROM hits h CROSS JOIN messages m`+transcriptJoin+`
+ WHERE m.chat_id=h.chat AND m.id BETWEEN h.lo AND h.hi AND COALESCE(m.topic_id,0)=h.topic
+ AND m.deleted_at IS NULL AND m.service IS NULL AND (m.text<>'' OR t.text IS NOT NULL)
+ ORDER BY h.pos,m.date,m.id`, args...)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	var b strings.Builder
-	runes := 0
+	prev, runes := -1, 0
 	for rows.Next() {
+		var i int
 		var text, transcript string
-		if err := rows.Scan(&text, &transcript); err != nil {
-			return "", err
+		if err := rows.Scan(&i, &text, &transcript); err != nil {
+			return nil, err
 		}
-		text = composeMessageText(text, transcript)
+		if prev != i {
+			b.Reset()
+			runes = 0
+			prev = i
+		}
+		if maxRunes > 0 && runes > maxRunes {
+			continue
+		}
 		if runes > 0 {
 			b.WriteByte('\n')
 			runes++
 		}
+		text = composeMessageText(text, transcript)
 		b.WriteString(text)
 		runes += len([]rune(text))
+		out[i] = b.String()
 		if maxRunes > 0 && runes > maxRunes {
-			break
+			out[i] = string([]rune(out[i])[:maxRunes-1]) + "…"
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	out := b.String()
-	if maxRunes > 0 && runes > maxRunes {
-		out = string([]rune(out)[:maxRunes-1]) + "…"
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ChatLink is what MessageLink needs to know about a chat.

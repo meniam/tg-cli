@@ -534,6 +534,30 @@ func wm(chat, id, topic int64) store.WordMatch {
 
 func approx(a, b float64) bool { return math.Abs(a-b) < 1e-12 }
 
+func fusionSnapshot(t testing.TB, metas []vectors.FragmentMeta) vectors.Snapshot {
+	t.Helper()
+	v, err := vectors.Open(filepath.Join(t.TempDir(), "vectors.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for start := 0; start < len(metas); start += 500 {
+		var rows []vectors.Fragment
+		for _, m := range metas[start:min(start+500, len(metas))] {
+			m.Model, m.ModelDigest = semModel, semDigest
+			rows = append(rows, vectors.Fragment{FragmentMeta: m, Vec: []float32{1, 0}})
+		}
+		if err := v.Put(t.Context(), rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := v.Snapshot(t.Context(), semModel, semDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 // The ranks are rigged so every term of the sum is known:
 //
 //	exact    25 (B), 12 (A), 50 (alone)
@@ -544,10 +568,11 @@ func approx(a, b float64) bool { return math.Abs(a-b) < 1e-12 }
 // 14 adds nothing to A on the stemmed leg.
 func TestFuseFragmentsOrderAndScores(t *testing.T) {
 	metas := []vectors.FragmentMeta{meta(1, 10, 19, 0), meta(1, 20, 29, 0), meta(1, 30, 39, 0)}
+	snapshot := fusionSnapshot(t, metas)
 	exact := []store.WordMatch{wm(1, 25, 0), wm(1, 12, 0), wm(1, 50, 0)}
 	stemmed := []store.WordMatch{wm(1, 12, 0), wm(1, 14, 0), wm(1, 25, 0)}
 	vector := []vectors.Hit{hit(1, 30, 39, 0), hit(1, 20, 29, 0)}
-	got := fuseFragments(10, exact, stemmed, vector, metas)
+	got := fuseFragments(10, exact, stemmed, vector, snapshot)
 
 	type want struct {
 		first   int64
@@ -575,7 +600,7 @@ func TestFuseFragmentsOrderAndScores(t *testing.T) {
 		t.Errorf("a message in no fragment must span itself: %+v", single)
 	}
 	// The result is cut to the limit.
-	if cut := fuseFragments(2, exact, stemmed, vector, metas); len(cut) != 2 || cut[0].ref.firstID != 20 || cut[1].ref.firstID != 10 {
+	if cut := fuseFragments(2, exact, stemmed, vector, snapshot); len(cut) != 2 || cut[0].ref.firstID != 20 || cut[1].ref.firstID != 10 {
 		t.Errorf("limit 2 gave %d fragments", len(cut))
 	}
 }
@@ -585,8 +610,9 @@ func TestFuseFragmentsOrderAndScores(t *testing.T) {
 // whose range holds its id.
 func TestFuseFragmentsOverlapAndTopics(t *testing.T) {
 	metas := []vectors.FragmentMeta{meta(1, 10, 19, 0), meta(1, 15, 24, 0), meta(1, 30, 39, 7)}
+	snapshot := fusionSnapshot(t, metas)
 	exact := []store.WordMatch{wm(1, 17, 0), wm(1, 18, 0), wm(1, 22, 0), wm(1, 35, 0), wm(1, 36, 7)}
-	got := fuseFragments(10, exact, nil, nil, metas)
+	got := fuseFragments(10, exact, nil, nil, snapshot)
 	var keys [][2]int64
 	for _, f := range got {
 		keys = append(keys, [2]int64{f.ref.firstID, f.ref.lastID})
@@ -603,7 +629,7 @@ func TestFuseFragmentsOverlapAndTopics(t *testing.T) {
 		}
 	}
 	// The same fragment found by two legs is one entry.
-	two := fuseFragments(10, []store.WordMatch{wm(1, 17, 0)}, nil, []vectors.Hit{hit(1, 10, 19, 0), hit(1, 15, 24, 0)}, metas)
+	two := fuseFragments(10, []store.WordMatch{wm(1, 17, 0)}, nil, []vectors.Hit{hit(1, 10, 19, 0), hit(1, 15, 24, 0)}, snapshot)
 	if len(two) != 2 {
 		t.Errorf("overlap gave %d fragments, want 2 (no duplicate)", len(two))
 	}
@@ -747,5 +773,23 @@ func TestSemanticSearchHidesChatClosedDuringEmbedding(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkFusionLargeChat(b *testing.B) {
+	metas := make([]vectors.FragmentMeta, 100000)
+	for i := range metas {
+		id := int64(i + 1)
+		metas[i] = meta(1, id, id, 0)
+	}
+	snapshot := fusionSnapshot(b, metas)
+	words := make([]store.WordMatch, 300)
+	for i := range words {
+		words[i] = wm(1, int64(len(metas)-i), 0)
+	}
+	for b.Loop() {
+		if got := fuseFragments(100, words, words, nil, snapshot); len(got) != 100 {
+			b.Fatalf("got %d hits", len(got))
+		}
 	}
 }

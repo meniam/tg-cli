@@ -37,18 +37,92 @@ type Hit struct {
 	Meta  FragmentMeta
 }
 
-// group holds the vectors of one model and digest as a single flat slice.
-// Rows are ordered by (chat_id, first_id), so a lower row index is also a
-// lower key, which makes tie-breaking by index equal to tie-breaking by key.
+// A generation shares immutable chat blocks and vector rows with its predecessor.
+// Chats and their rows are sorted by key to preserve the tie order.
 type group struct {
-	dim   int
-	data  []float32 // len(metas)*dim floats, row-major
-	metas []FragmentMeta
+	dim, count int
+	chats      []chatBlock
 }
 
-// Search returns up to k fragments with the highest scores, best first. Equal
-// scores are ordered by (chat_id, first_id). It is safe to call from several
-// goroutines, also while another goroutine writes.
+const blockRows = 256
+
+type chatBlock struct {
+	// maxLast bounds this block. prefixLast includes all earlier blocks of
+	// the same chat so overlapping intervals cannot hide an earlier match.
+	maxLast, prefixLast int64
+	id                  int64
+	rows                []vectorRow
+}
+
+type vectorRow struct {
+	meta FragmentMeta
+	vec  []float32
+}
+
+func (g *group) position(id int64) int {
+	return sort.Search(len(g.chats), func(i int) bool { return g.chats[i].id >= id })
+}
+
+func (g *group) appendRow(m FragmentMeta, v []float32) {
+	if len(g.chats) == 0 || g.chats[len(g.chats)-1].id != m.ChatID || len(g.chats[len(g.chats)-1].rows) == blockRows {
+		block := chatBlock{id: m.ChatID}
+		if n := len(g.chats); n > 0 && g.chats[n-1].id == m.ChatID {
+			block.prefixLast = g.chats[n-1].prefixLast
+		}
+		g.chats = append(g.chats, block)
+	}
+	c := &g.chats[len(g.chats)-1]
+	c.rows = append(c.rows, vectorRow{m, v})
+	c.maxLast = max(c.maxLast, m.LastID)
+	c.prefixLast = max(c.prefixLast, m.LastID)
+	g.count++
+}
+
+// Snapshot pins one immutable generation for scoring and word-hit lookup.
+// Its zero value represents an empty index.
+type Snapshot struct{ g *group }
+
+func (s *Store) Snapshot(ctx context.Context, model, digest string) (Snapshot, error) {
+	if model == "" {
+		return Snapshot{}, errors.New("search: model is empty")
+	}
+	g, err := s.loadGroup(ctx, modelKey{model, digest})
+	return Snapshot{g: g}, err
+}
+
+func (v Snapshot) Empty() bool { return v.g == nil || v.g.count == 0 }
+
+// Locate returns the first fragment in key order covering this message and topic.
+func (v Snapshot) Locate(chat, topic, id int64) (FragmentMeta, bool) {
+	if !v.Empty() {
+		blocks := v.g.chats
+		i := sort.Search(len(blocks), func(i int) bool {
+			b := blocks[i]
+			return b.id > chat || b.id == chat && b.prefixLast >= id
+		})
+		for ; i < len(blocks) && blocks[i].id == chat; i++ {
+			b := blocks[i]
+			if b.rows[0].meta.FirstID > id {
+				break
+			}
+			if b.maxLast < id {
+				continue
+			}
+			for j := range b.rows {
+				m := &b.rows[j].meta
+				if m.FirstID > id {
+					break
+				}
+				if m.LastID >= id && m.TopicID == topic {
+					return *m, true
+				}
+			}
+		}
+	}
+	return FragmentMeta{}, false
+}
+
+// Search returns up to k fragments in score order, breaking ties by key.
 func (s *Store) Search(ctx context.Context, query []float32, k int, opts SearchOptions) ([]Hit, error) {
 	if opts.Model == "" {
 		return nil, errors.New("search: model is empty")
@@ -60,97 +134,98 @@ func (s *Store) Search(ctx context.Context, query []float32, k int, opts SearchO
 	if k <= 0 {
 		return nil, nil
 	}
-	g, err := s.loadGroup(ctx, modelKey{opts.Model, opts.ModelDigest})
+	snapshot, err := s.Snapshot(ctx, opts.Model, opts.ModelDigest)
 	if err != nil {
 		return nil, err
 	}
-	if len(g.metas) == 0 {
+	return snapshot.search(ctx, q, k, opts)
+}
+
+// Search scores rows from this generation, restricted to the permitted chats.
+func (v Snapshot) Search(ctx context.Context, query []float32, k int, chatID *int64, allow func(int64) bool) ([]Hit, error) {
+	q, err := normalized(query)
+	if err != nil {
+		return nil, fmt.Errorf("search: query: %w", err)
+	}
+	return v.search(ctx, q, k, SearchOptions{ChatID: chatID, Allow: allow})
+}
+
+func (v Snapshot) search(ctx context.Context, q []float32, k int, opts SearchOptions) ([]Hit, error) {
+	if k <= 0 || v.Empty() {
 		return nil, nil
 	}
-	if g.dim != len(q) {
-		return nil, fmt.Errorf("search: %w: query has %d, stored %d", ErrDimension, len(q), g.dim)
+	if v.g.dim != len(q) {
+		return nil, fmt.Errorf("search: %w: query has %d, stored %d", ErrDimension, len(q), v.g.dim)
 	}
-	return g.top(ctx, q, k, opts)
+	return v.g.top(ctx, q, k, opts)
 }
 
 type candidate struct {
 	score float32
-	row   int
+	meta  *FragmentMeta
 }
 
 func (g *group) top(ctx context.Context, q []float32, k int, opts SearchOptions) ([]Hit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	best := make([]candidate, 0, min(k, len(g.metas)))
-	var (
-		lastChat    int64
-		lastAllowed bool
-		haveLast    bool
-	)
-	start, end := 0, len(g.metas)
+	best := make([]candidate, 0, min(k, g.count))
+	chats := g.chats
 	if opts.ChatID != nil {
-		start = sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID >= *opts.ChatID })
-		end = sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID > *opts.ChatID })
+		i := g.position(*opts.ChatID)
+		if i == len(chats) || chats[i].id != *opts.ChatID {
+			return []Hit{}, nil
+		}
+		end := sort.Search(len(chats), func(j int) bool { return chats[j].id > *opts.ChatID })
+		chats = chats[i:end]
 	}
-	for row := start; row < end; row++ {
-		if row&4095 == 0 {
+	scanned := 0
+	allowed := true
+	for i, chat := range chats {
+		if i > 0 && i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		chat := g.metas[row].ChatID
-		if !haveLast || chat != lastChat {
-			lastChat, haveLast = chat, true
-			lastAllowed = (opts.ChatID == nil || *opts.ChatID == chat) && (opts.Allow == nil || opts.Allow(chat))
+		if opts.Allow != nil && (i == 0 || chat.id != chats[i-1].id) {
+			allowed = opts.Allow(chat.id)
 		}
-		if !lastAllowed {
+		if !allowed {
 			continue
 		}
-		score := dot(q, g.data[row*g.dim:(row+1)*g.dim])
-		// Rows arrive in key order, so a score equal to the current worst
-		// belongs behind it and cannot enter a full list.
-		if len(best) == k && score <= best[k-1].score {
-			continue
+		for j := range chat.rows {
+			scanned++
+			if scanned%4096 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			r := &chat.rows[j]
+			score := dot(q, r.vec)
+			// Rows arrive in key order, so a score equal to the current worst
+			// belongs behind it and cannot enter a full list.
+			if len(best) == k && score <= best[k-1].score {
+				continue
+			}
+			at := len(best)
+			if at == k {
+				at--
+			} else {
+				best = append(best, candidate{})
+			}
+			for at > 0 && best[at-1].score < score {
+				best[at] = best[at-1]
+				at--
+			}
+			best[at] = candidate{score: score, meta: &r.meta}
 		}
-		at := len(best)
-		if at == k {
-			at--
-		} else {
-			best = append(best, candidate{})
-		}
-		for at > 0 && best[at-1].score < score {
-			best[at] = best[at-1]
-			at--
-		}
-		best[at] = candidate{score: score, row: row}
 	}
 	hits := make([]Hit, len(best))
 	for i, c := range best {
-		meta := g.metas[c.row]
+		meta := *c.meta
 		hits[i] = Hit{Key: meta.Key(), Score: c.score, Meta: meta}
 	}
 	return hits, nil
-}
-
-// MetadataForChats returns metadata from a model generation for selected chats.
-func (s *Store) MetadataForChats(ctx context.Context, model, digest string, chats []int64) ([]FragmentMeta, bool, error) {
-	g, err := s.loadGroup(ctx, modelKey{model, digest})
-	if err != nil {
-		return nil, false, err
-	}
-	seen := make(map[int64]struct{}, len(chats))
-	var result []FragmentMeta
-	for _, id := range chats {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		start := sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID >= id })
-		end := sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID > id })
-		result = append(result, g.metas[start:end]...)
-	}
-	return result, len(g.metas) != 0, nil
 }
 
 // dot returns the scalar product of a and b, which must have equal length.
@@ -226,15 +301,7 @@ func (s *Store) loadGroup(ctx context.Context, key modelKey) (*group, error) {
 }
 
 func (s *Store) readGroup(ctx context.Context, key modelKey) (*group, error) {
-	var count int
-	if err := s.read.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM fragments WHERE model = ? AND model_digest = ?`, key.model, key.digest).Scan(&count); err != nil {
-		return nil, fmt.Errorf("load vectors: %w", err)
-	}
-	g := &group{metas: make([]FragmentMeta, 0, count)}
-	if count == 0 {
-		return g, nil
-	}
+	g := &group{}
 	rows, err := s.read.QueryContext(ctx, `SELECT chat_id, topic_id, first_id, last_id, starts_at, ends_at,
 chars, text_hash, model, model_digest, dim, embedded_at, vec
 FROM fragments WHERE model = ? AND model_digest = ? ORDER BY chat_id, first_id`, key.model, key.digest)
@@ -242,6 +309,8 @@ FROM fragments WHERE model = ? AND model_digest = ? ORDER BY chat_id, first_id`,
 		return nil, fmt.Errorf("load vectors: %w", err)
 	}
 	defer rows.Close()
+	// Keep sequential reads contiguous, while allowing old slabs to be reclaimed.
+	var slab []float32
 	for rows.Next() {
 		var (
 			m    FragmentMeta
@@ -253,14 +322,17 @@ FROM fragments WHERE model = ? AND model_digest = ? ORDER BY chat_id, first_id`,
 		}
 		if g.dim == 0 {
 			g.dim = m.Dim
-			g.data = make([]float32, 0, count*g.dim)
 		}
 		if m.Dim != g.dim || len(blob) != 4*g.dim {
 			return nil, fmt.Errorf("load vectors: fragment %d/%d is corrupt: dim %d, blob %d bytes, expected dim %d",
 				m.ChatID, m.FirstID, m.Dim, len(blob), g.dim)
 		}
-		g.data = decodeVec(g.data, blob)
-		g.metas = append(g.metas, m)
+		if cap(slab)-len(slab) < g.dim {
+			slab = make([]float32, 0, 64*g.dim)
+		}
+		start := len(slab)
+		slab = decodeVec(slab, blob)
+		g.appendRow(m, slab[start:len(slab):len(slab)])
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("load vectors: %w", err)

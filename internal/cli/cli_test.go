@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -402,7 +403,7 @@ func (s *safeBuffer) String() string {
 }
 
 type testEnv struct {
-	t     *testing.T
+	t     testing.TB
 	home  string
 	env   map[string]string
 	tg    *fakeTelegram
@@ -435,7 +436,7 @@ const (
 	fixtureIOSHash     = "11111111111111111111111111111111"
 )
 
-func newEnv(t *testing.T) *testEnv {
+func newEnv(t testing.TB) *testEnv {
 	t.Helper()
 	// Unix socket paths are length-limited and t.TempDir is too long on macOS.
 	home, err := os.MkdirTemp("/tmp", "tgc")
@@ -1454,4 +1455,40 @@ func (f *fakeTelegram) AccountPrivacySet(_ context.Context, p rpc.PrivacySetPara
 func (f *fakeTelegram) CacheJoinRequestUsers(context.Context, []rpc.JoinRequest) error {
 	f.audit01Record("CacheJoinRequestUsers")
 	return nil
+}
+
+// BenchmarkCLIStatus includes command construction and a fresh Unix socket
+// connection to the in-process daemon with fake Telegram.
+func BenchmarkCLIStatus(b *testing.B) {
+	e := newEnv(b)
+	e.startDaemon()
+	for b.Loop() {
+		if r := e.run("status"); r.code != 0 {
+			b.Fatal(r.stdout)
+		}
+	}
+}
+
+// BenchmarkDaemonHeap measures retained heap across repeated CLI connections.
+// Both sides of the Unix socket run in this test process.
+func BenchmarkDaemonHeap(b *testing.B) {
+	e := newEnv(b)
+	e.startDaemon()
+	run := func() {
+		if r := e.run("status"); r.code != 0 {
+			b.Fatal(r.stdout)
+		}
+	}
+	for range 20 {
+		run()
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for b.Loop() {
+		run()
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	b.ReportMetric(float64(int64(after.HeapAlloc)-int64(before.HeapAlloc))/1024, "heap-delta-KiB")
 }

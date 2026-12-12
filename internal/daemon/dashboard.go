@@ -3,8 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
+	"slices"
 	"time"
 
 	"tg-cli/internal/rpc"
@@ -134,19 +134,29 @@ func dashboardHistory(stats store.DashboardStats) rpc.DashboardHistory {
 // dashboardJobs lists the active history loads and the state of the full-data job.
 func (d *daemon) dashboardJobs(ctx context.Context, allowed func(int64) bool) (rpc.DashboardJobs, error) {
 	jobs := rpc.DashboardJobs{Sync: []rpc.DashboardSyncJob{}}
+	var ids []int64
 	for _, job := range d.sync.snapshots() {
 		switch job.State {
 		case rpc.HistorySyncQueued, rpc.HistorySyncRunning, rpc.HistorySyncWaitingFlood:
 			item := rpc.DashboardSyncJob{ChatID: job.ChatID, State: job.State, Source: job.Source, Pages: job.Pages, Loaded: job.Loaded}
 			if allowed(job.ChatID) {
-				chat, err := d.store.GetChat(ctx, job.ChatID)
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					return rpc.DashboardJobs{}, err
-				}
-				item.ChatTitle = chat.Title
+				ids = append(ids, job.ChatID)
 			}
 			jobs.Sync = append(jobs.Sync, item)
 		}
+	}
+	titles := make(map[int64]string, len(ids))
+	for batch := range slices.Chunk(ids, 500) {
+		links, err := d.store.ChatLinks(ctx, batch)
+		if err != nil {
+			return rpc.DashboardJobs{}, err
+		}
+		for id, link := range links {
+			titles[id] = link.Title
+		}
+	}
+	for i := range jobs.Sync {
+		jobs.Sync[i].ChatTitle = titles[jobs.Sync[i].ChatID]
 	}
 	full := d.full.status()
 	jobs.Full = rpc.DashboardFullJob{State: full.State, Done: full.Done + full.Failed, Total: full.Total}

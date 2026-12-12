@@ -70,20 +70,29 @@ func (d *daemon) searchSemantic(ctx context.Context, params json.RawMessage) (an
 		return rpc.SemanticSearchResult{Fragments: []rpc.SemanticFragment{}}, nil
 	}
 	legSize := limit * semanticLegFactor
+	// Model work and the two local word queries are independent. Join the
+	// worker on every path, including a failed or cancelled database read.
+	vectorCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var leg vectorResult
+	var vectorErr error
+	var wg sync.WaitGroup
+	runVector := func() { leg, vectorErr = d.vectorLeg(vectorCtx, p.Query, legSize, chatID, policy, minSimilarity) }
+	if d.vectors != nil && d.embedder != nil {
+		wg.Go(runVector)
+	} else {
+		runVector()
+	}
 	exact, stemmed, err := d.store.WordLegs(ctx, store.WordLegOptions{Query: p.Query, Prefix: p.Prefix, Limit: legSize, ChatID: chatID, ChatFilter: chatFilter(policy)})
+	if err != nil {
+		cancel()
+	}
+	wg.Wait()
 	if err != nil {
 		return nil, storeError(err)
 	}
-	candidateChats := make([]int64, 0, len(exact)+len(stemmed))
-	for _, m := range exact {
-		candidateChats = append(candidateChats, m.ChatID)
-	}
-	for _, m := range stemmed {
-		candidateChats = append(candidateChats, m.ChatID)
-	}
-	leg, err := d.vectorLeg(ctx, p.Query, legSize, chatID, policy, minSimilarity, candidateChats)
-	if err != nil {
-		return nil, err
+	if vectorErr != nil {
+		return nil, vectorErr
 	}
 	release, err := d.lockAccess(func(current access.Policy) error {
 		policy = current
@@ -96,26 +105,30 @@ func (d *daemon) searchSemantic(ctx context.Context, params json.RawMessage) (an
 		return nil, err
 	}
 	defer release()
-	fused := fuseFragments(limit, exact, stemmed, leg.hits, leg.metas)
+	fused := fuseFragments(limit, exact, stemmed, leg.hits, leg.snapshot)
 	result := rpc.SemanticSearchResult{Fragments: make([]rpc.SemanticFragment, 0, len(fused)), VectorSkipped: leg.skipped, VectorDropped: leg.dropped}
 	chatIDs := make([]int64, 0, len(fused))
+	ranges := make([]store.FragmentRange, 0, len(fused))
+	visibleHits := fused[:0]
 	for _, f := range fused {
-		chatIDs = append(chatIDs, f.ref.chatID)
+		r := f.ref
+		if !policy.Allowed(r.chatID) {
+			continue
+		}
+		visibleHits = append(visibleHits, f)
+		chatIDs = append(chatIDs, r.chatID)
+		ranges = append(ranges, store.FragmentRange{ChatID: r.chatID, TopicID: r.topicID, FirstID: r.firstID, LastID: r.lastID})
 	}
 	links, err := d.store.ChatLinks(ctx, chatIDs)
 	if err != nil {
 		return nil, storeError(err)
 	}
-	for _, f := range fused {
-		// A closed chat cannot get here: every leg filters it. This check keeps
-		// the text of a closed chat unread even if a leg ever stopped doing so.
-		if !policy.Allowed(f.ref.chatID) {
-			continue
-		}
-		text, err := d.store.FragmentText(ctx, f.ref.chatID, f.ref.topicID, f.ref.firstID, f.ref.lastID, semanticTextRunes)
-		if err != nil {
-			return nil, storeError(err)
-		}
+	texts, err := d.store.FragmentTexts(ctx, ranges, semanticTextRunes)
+	if err != nil {
+		return nil, storeError(err)
+	}
+	for i, f := range visibleHits {
+		text := texts[i]
 		if text == "" {
 			// Every message of the fragment was deleted after it was indexed.
 			continue
@@ -150,10 +163,8 @@ func semanticFragment(f *fusedFragment, text string, chat store.ChatLink) rpc.Se
 
 // vectorResult is what the vector leg hands to the fusion.
 type vectorResult struct {
-	hits []vectors.Hit
-	// metas are the stored fragments of the current model, in key order; the
-	// word legs use them to find the fragment of a message.
-	metas []vectors.FragmentMeta
+	hits     []vectors.Hit
+	snapshot vectors.Snapshot
 	// skipped is the reason the leg did not run, empty if it did.
 	skipped string
 	// dropped is the number of hits left out for a cosine below the threshold.
@@ -166,7 +177,7 @@ type vectorResult struct {
 // on the way, except the cancellation of the request, becomes a reason in
 // skipped: the search never fails because of the vector side. A leg that ran
 // but lost every hit to the threshold is not skipped.
-func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int64, policy access.Policy, minSimilarity float64, candidates ...[]int64) (vectorResult, error) {
+func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int64, policy access.Policy, minSimilarity float64) (vectorResult, error) {
 	if d.vectors == nil || d.embedder == nil {
 		if d.semanticFailure != "" {
 			return vectorResult{skipped: rpc.VectorSkippedError}, nil
@@ -184,11 +195,11 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 		return vectorResult{skipped: reason}, nil
 	}
 	// An empty file needs no Ollama call to answer.
-	stats, err := d.vectors.Stats(ctx)
+	present, err := d.vectors.HasFragments(ctx)
 	if err != nil {
 		return skip(err)
 	}
-	if stats.Rows == 0 {
+	if !present {
 		return vectorResult{skipped: rpc.VectorSkippedIndexEmpty}, nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, semanticQueryTimeout)
@@ -197,15 +208,11 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 	if err != nil {
 		return skip(err)
 	}
-	var chats []int64
-	if len(candidates) != 0 {
-		chats = candidates[0]
-	}
-	metas, hasVectors, err := d.vectors.MetadataForChats(ctx, info.Name, info.Digest, chats)
+	snapshot, err := d.vectors.Snapshot(ctx, info.Name, info.Digest)
 	if err != nil {
 		return skip(err)
 	}
-	if !hasVectors {
+	if snapshot.Empty() {
 		return vectorResult{skipped: rpc.VectorSkippedIndexEmpty}, nil
 	}
 	embedded, err := d.embedder.Embed(callCtx, []string{query})
@@ -217,11 +224,11 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 	if len(embedded) != 1 {
 		return skip(errors.New("the embedder returned a wrong number of vectors"))
 	}
-	options := vectors.SearchOptions{Model: info.Name, ModelDigest: info.Digest, ChatID: chatID}
+	var allow func(int64) bool
 	if policy.Enabled() {
-		options.Allow = policy.Allowed
+		allow = policy.Allowed
 	}
-	hits, err := d.vectors.Search(ctx, embedded[0], k, options)
+	hits, err := snapshot.Search(ctx, embedded[0], k, chatID, allow)
 	if err != nil {
 		return skip(err)
 	}
@@ -237,7 +244,7 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 			}
 		}
 	}
-	return vectorResult{hits: kept, metas: metas, dropped: len(hits) - len(kept)}, nil
+	return vectorResult{hits: kept, snapshot: snapshot, dropped: len(hits) - len(kept)}, nil
 }
 
 // semanticModelInfoTTL is how long a search trusts the model name and digest it
@@ -384,19 +391,10 @@ func (f *fusedFragment) sources() []string {
 // of a fragment for match_link is the one with the highest fused score over the
 // word legs; the earlier leg and rank win a tie. Equal fragment scores keep the
 // order exact, stemmed, vector. The result is cut to limit.
-func fuseFragments(limit int, exact, stemmed []store.WordMatch, vector []vectors.Hit, metas []vectors.FragmentMeta) []*fusedFragment {
-	byChat := make(map[int64][]vectors.FragmentMeta)
-	for _, m := range metas {
-		byChat[m.ChatID] = append(byChat[m.ChatID], m)
-	}
+func fuseFragments(limit int, exact, stemmed []store.WordMatch, vector []vectors.Hit, snapshot vectors.Snapshot) []*fusedFragment {
 	locate := func(m store.WordMatch) fragmentRef {
-		for _, meta := range byChat[m.ChatID] {
-			if meta.FirstID > m.ID {
-				break
-			}
-			if m.ID <= meta.LastID && meta.TopicID == m.TopicID {
-				return fragmentRef{chatID: meta.ChatID, topicID: meta.TopicID, firstID: meta.FirstID, lastID: meta.LastID, startsAt: meta.StartsAt, endsAt: meta.EndsAt, indexed: true}
-			}
+		if meta, ok := snapshot.Locate(m.ChatID, m.TopicID, m.ID); ok {
+			return fragmentRef{chatID: meta.ChatID, topicID: meta.TopicID, firstID: meta.FirstID, lastID: meta.LastID, startsAt: meta.StartsAt, endsAt: meta.EndsAt, indexed: true}
 		}
 		return fragmentRef{chatID: m.ChatID, topicID: m.TopicID, firstID: m.ID, lastID: m.ID, startsAt: m.Date, endsAt: m.Date}
 	}

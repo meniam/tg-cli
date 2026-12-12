@@ -59,7 +59,7 @@ func (db *DB) WebTopics(ctx context.Context, chatID int64) ([]rpc.WebTopic, erro
 		SELECT topic_id,max(id) last_id FROM messages
 		WHERE chat_id=? AND deleted_at IS NULL AND topic_id>0 GROUP BY topic_id
 	), actions AS MATERIALIZED (
-		SELECT topic_id,id,json_extract(raw,'$.action.title') title FROM messages
+		SELECT topic_id,id,json_extract(raw,'$.action.title') title FROM messages INDEXED BY messages_topic_titles_idx
 		WHERE chat_id=? AND deleted_at IS NULL
 		AND json_extract(raw,'$.action._') IN ('messageActionTopicEdit','messageActionTopicCreate')
 		AND json_type(raw,'$.action.title')='text'
