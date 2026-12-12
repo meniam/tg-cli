@@ -19,6 +19,33 @@ import (
 
 const discoveryDefaultLimit = 20
 const discoveryMaxLimit = 100
+const discoveryMaxBytes = 768 << 10
+
+func discoveryFits(v any) bool {
+	raw, err := json.Marshal(v)
+	// Leave room for cursor and response envelope metadata.
+	return err == nil && len(raw) <= discoveryMaxBytes-1024
+}
+
+func discoveryPage(messages []rpc.Message, chatID int64, limit int) rpc.MessagesResult {
+	result := rpc.MessagesResult{Messages: []rpc.Message{}}
+	for i, message := range messages {
+		if len(result.Messages) >= limit {
+			break
+		}
+		result.Messages = append(result.Messages, message)
+		result.NextCursor = encodeCursor(chatID, message.ID)
+		if !discoveryFits(result) && len(result.Messages) > 1 {
+			result.Messages = result.Messages[:len(result.Messages)-1]
+			result.NextCursor = encodeCursor(chatID, result.Messages[len(result.Messages)-1].ID)
+			return result
+		}
+		if i == len(messages)-1 && len(messages) < discoveryMaxLimit {
+			result.NextCursor = ""
+		}
+	}
+	return result
+}
 
 func discoveryLimit(limit int) (int, error) {
 	if limit == 0 {
@@ -87,17 +114,7 @@ func searchMessagesAPI(ctx context.Context, api *tg.Client, input tg.InputPeerCl
 		return rpc.MessagesResult{}, err
 	}
 	messages := convertMessages(modified, chat.ID, &rpc.Sender{ID: chat.ID, Name: chat.Title, Username: chat.Username})
-	result := rpc.MessagesResult{Messages: []rpc.Message{}}
-	for _, message := range messages {
-		if len(result.Messages) == limit {
-			break
-		}
-		result.Messages = append(result.Messages, message)
-	}
-	if len(messages) > limit || len(messages) >= limit && len(messages) == discoveryMaxLimit {
-		result.NextCursor = encodeCursor(chat.ID, result.Messages[len(result.Messages)-1].ID)
-	}
-	return result, nil
+	return discoveryPage(messages, chat.ID, limit), nil
 }
 
 func modifiedMessages(response tg.MessagesMessagesClass) (tg.ModifiedMessagesMessages, error) {
@@ -256,6 +273,7 @@ func searchPublicAPI(ctx context.Context, api *tg.Client, query string, limit in
 	entities := messageEntities(modified)
 	result := rpc.PublicSearchResult{Hits: []rpc.PublicHit{}}
 	var last tg.NotEmptyMessage
+	trimmed := false
 	for _, raw := range modified.GetMessages() {
 		msg, ok := raw.(tg.NotEmptyMessage)
 		if !ok {
@@ -274,16 +292,21 @@ func searchPublicAPI(ctx context.Context, api *tg.Client, query string, limit in
 			continue
 		}
 		result.Hits = append(result.Hits, rpc.PublicHit{ChatID: chatID, Chat: chat, Message: converted})
+		if !discoveryFits(result) && len(result.Hits) > 1 {
+			result.Hits = result.Hits[:len(result.Hits)-1]
+			trimmed = true
+			break
+		}
 		last = msg
 	}
-	if len(result.Hits) == limit && last != nil {
+	if (trimmed || len(result.Hits) == limit) && last != nil {
 		next, ok := publicCursorPeer(last.GetPeerID(), entities)
 		if !ok {
 			return rpc.PublicSearchResult{}, rpc.NewError(rpc.CodeTelegram, "Telegram did not return the peer for the search cursor")
 		}
 		next.V, next.Query, next.ID = 1, query, last.GetID()
 		next.Rate = last.GetDate()
-		if slice, ok := response.(*tg.MessagesMessagesSlice); ok {
+		if slice, ok := response.(*tg.MessagesMessagesSlice); ok && !trimmed {
 			if rate, has := slice.GetNextRate(); has {
 				next.Rate = rate
 			}
@@ -336,9 +359,20 @@ func contextAPI(ctx context.Context, api *tg.Client, input tg.InputPeerClass, ch
 	if len(after) > p.After {
 		after = after[:p.After]
 	}
-	out := append(before, *anchor)
-	out = append(out, after...)
-	return rpc.MessagesResult{Messages: out}, nil
+	result := rpc.MessagesResult{}
+	for {
+		result.Messages = append(append(append([]rpc.Message{}, before...), *anchor), after...)
+		if discoveryFits(result) || len(before)+len(after) == 0 {
+			return result, nil
+		}
+		result.Truncated = true
+		if len(before) > 0 {
+			before = before[1:]
+		}
+		if len(after) > 0 {
+			after = after[:len(after)-1]
+		}
+	}
 }
 
 func (c *Client) Comments(ctx context.Context, ref chatref.Ref, p rpc.CommentsParams) (rpc.MessagesResult, error) {
@@ -391,17 +425,7 @@ func commentsAPI(ctx context.Context, api *tg.Client, input tg.InputPeerClass, c
 		return rpc.MessagesResult{}, err
 	}
 	messages := convertMessages(modified, 0, nil)
-	result := rpc.MessagesResult{Messages: []rpc.Message{}}
-	for _, message := range messages {
-		if len(result.Messages) >= limit {
-			break
-		}
-		result.Messages = append(result.Messages, message)
-	}
-	if len(messages) > limit || len(messages) >= limit && len(messages) == discoveryMaxLimit {
-		result.NextCursor = encodeCursor(chat.ID, result.Messages[len(result.Messages)-1].ID)
-	}
-	return result, nil
+	return discoveryPage(messages, chat.ID, limit), nil
 }
 
 func (c *Client) MessageLink(ctx context.Context, ref chatref.Ref, p rpc.LinkParams) (rpc.LinkResult, error) {

@@ -48,15 +48,13 @@ func TestContextKeepsCenterWithinBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := json.Marshal(result)
-	var fields map[string]any
-	_ = json.Unmarshal(data, &fields)
 	found := false
 	for _, m := range result.Messages {
 		if m.ID == 50 {
 			found = true
 		}
 	}
-	if len(data) > 768<<10 || !found || fields["truncated"] != true {
-		t.Fatalf("size=%d center=%v truncated=%v", len(data), found, fields["truncated"])
+	if len(data) > 768<<10 || !found || !result.Truncated {
+		t.Fatalf("size=%d center=%v truncated=%v", len(data), found, result.Truncated)
 	}
 }

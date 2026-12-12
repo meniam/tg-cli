@@ -125,7 +125,10 @@ func TestDiscoveryContextLocalAndRemote(t *testing.T) {
 	tg.user = &rpc.User{ID: 42}
 	tg.messages = rpc.MessagesResult{Messages: []rpc.Message{discoveryMessage(42, 21, "remote")}}
 	remote, err := d.messageContext(ctx, params(t, rpc.ContextParams{Chat: "42", ID: 21}))
-	if err != nil || len(remote.(rpc.MessagesResult).Messages) != 1 || tg.calls["context"] != 1 {
+	if err != nil || len(remote.(struct {
+		rpc.MessagesResult
+		Truncated bool `json:"truncated,omitempty"`
+	}).Messages) != 1 || tg.calls["context"] != 1 {
 		t.Fatalf("remote: %+v %v", remote, err)
 	}
 	if _, err := db.GetMessage(ctx, 42, 21); err != nil {

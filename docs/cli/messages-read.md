@@ -163,6 +163,8 @@ tg message pinned @release_team --limit 5
 
 ### tg message search
 
+Telegram search pages fit a 768 KiB response budget; use `next_cursor` to continue a shortened page.
+
 Searches the messages of one chat, or across Telegram with `--public`.
 
 ```text
@@ -217,7 +219,7 @@ With `--public`:
 
 ### tg message context
 
-Reads the messages around one message.
+Reads the messages around one message. If the Telegram result exceeds the response budget, the target remains and `truncated: true` indicates that outer messages were removed.
 
 ```text
 tg message context <chat> <id> | context <message-link> [flags]
