@@ -61,6 +61,16 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 		}
 		m.fail(task, err)
 	}
+	recordSavedPage := func(loaded int) error {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+		defer cancel()
+		progress, _, err := m.d.store.SyncState(readCtx, task.ChatID)
+		if err != nil {
+			return err
+		}
+		m.recordPage(task, &progress, loaded)
+		return nil
+	}
 	progress, _, err := m.d.store.SyncState(ctx, task.ChatID)
 	if err != nil {
 		fail(err)
@@ -106,7 +116,10 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 				fail(err)
 				return
 			}
-			m.recordPage(task, nil, 0)
+			if err := recordSavedPage(0); err != nil {
+				fail(err)
+				return
+			}
 			m.finish(task, rpc.HistorySyncDone, 0, "")
 			return
 		}
@@ -133,7 +146,10 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 			fail(err)
 			return
 		}
-		m.recordPage(task, nil, len(messages))
+		if err := recordSavedPage(len(messages)); err != nil {
+			fail(err)
+			return
+		}
 		m.d.voiceSyncPage(ctx, task.ChatID, messages, m.clock.Now())
 		loaded += len(messages)
 		if stop {
