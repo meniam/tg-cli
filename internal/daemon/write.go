@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"tg-cli/internal/access"
 	"tg-cli/internal/chatref"
 	"tg-cli/internal/rpc"
 )
@@ -123,29 +122,7 @@ func (d *daemon) writeReference(ctx context.Context, value string, writing bool)
 
 // lockChatWrite keeps revocations ordered with the Telegram write.
 func (d *daemon) lockChatWrite(id int64, readIDs ...int64) (func(), error) {
-	policy := d.policy()
-	d.accessMu.RLock()
-	if d.accessSnapshot != nil {
-		policy = *d.accessSnapshot
-	}
-	if d.legacyAccessPresent() || d.legacyConfigPresent() {
-		policy = access.Denied()
-	}
-	if !policy.Allowed(id) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrChatNotFound()
-	}
-	for _, readID := range readIDs {
-		if !policy.Allowed(readID) {
-			d.accessMu.RUnlock()
-			return nil, rpc.ErrChatNotFound()
-		}
-	}
-	if !policy.WriteAllowed(id) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrWriteDisabled()
-	}
-	return d.accessMu.RUnlock, nil
+	return d.lockAccess(writeCheck(id, readIDs...))
 }
 
 func (d *daemon) messageSend(ctx context.Context, raw json.RawMessage) (any, error) {
