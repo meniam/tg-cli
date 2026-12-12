@@ -17,6 +17,14 @@ func (d *daemon) draftGet(ctx context.Context, raw json.RawMessage) (any, error)
 		return nil, err
 	}
 	res, err := d.telegram(ctx).DraftGet(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	release, err := d.lockAccess(readCheck(id))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	res.ChatID = id
 	return res, err
 }

@@ -133,7 +133,8 @@ Inline queries require write access to the destination and visibility of the bot
 
 Access changes are ordered with Telegram writes: revoking `write`, `dialogs`,
 `sessions`, `create` or `profile` waits for an ongoing protected call. The next
-call checks the new policy.
+call checks the new policy. Draft and button reads recheck chat visibility after
+Telegram responds.
 
 ## Media downloads
 

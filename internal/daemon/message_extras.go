@@ -348,11 +348,20 @@ func (d *daemon) messageButtons(ctx context.Context, raw json.RawMessage) (any, 
 	if p.ID <= 0 {
 		return nil, rpc.NewError(rpc.CodeInvalidParams, "message id must be positive")
 	}
-	ref, _, err := d.writeReference(ctx, p.Chat, false)
+	ref, id, err := d.writeReference(ctx, p.Chat, false)
 	if err != nil {
 		return nil, err
 	}
-	return d.telegram(ctx).MessageButtons(ctx, ref, p.ID)
+	result, err := d.telegram(ctx).MessageButtons(ctx, ref, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	release, err := d.lockAccess(readCheck(id))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return result, nil
 }
 func (d *daemon) messagePress(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p rpc.PressParams
