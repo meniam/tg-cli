@@ -97,7 +97,7 @@ func (d *daemon) saveMembers(ctx context.Context, members []rpc.Member) {
 
 func (d *daemon) saveChatInfo(ctx context.Context, info rpc.ChatInfo) {
 	item := store.Chat{
-		Raw: info.Raw, ID: info.ID, Type: info.Type, Title: info.Title, Username: optionalText(info.Username),
+		Raw: info.Raw, ID: info.ID, Type: info.Type, Title: info.Title, Username: &info.Username,
 		About: optionalText(info.About), Members: positiveIntPointer(info.Members), // 0 means unknown
 		Forum: boolPointer(info.Forum), Verified: boolPointer(info.Verified), Settings: info.Settings,
 	}
