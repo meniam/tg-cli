@@ -614,8 +614,6 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodMessageReaders, d.messageReaders)
 	d.handle(rpc.MethodMessageTranscribe, d.messageTranscribe)
 	d.handle(rpc.MethodMessageTranslate, d.messageTranslate)
-	// The local queue waits up to 600 seconds for the job, plus a margin.
-	d.srv.SetMethodTimeout(rpc.MethodMessageTranscribe, 630*time.Second)
 	d.registerVoice()
 	d.registerChatLimit()
 	d.handle(rpc.MethodAccountProfile, d.accountProfile)
@@ -628,19 +626,15 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodChatDecline, d.declineJoinRequest)
 	d.handle(rpc.MethodAccountEmojiStatuses, d.accountEmojiStatuses)
 	d.handle(rpc.MethodMessageDownload, d.messageDownload)
-	d.srv.SetMethodTimeout(rpc.MethodMessageDownload, 600*time.Second)
 	d.handle(rpc.MethodMessagePinned, d.messagePinned)
 	d.handle(rpc.MethodMessageScheduledList, d.scheduledList)
 	d.handle(rpc.MethodMessageScheduledDelete, d.scheduledDelete)
 	d.handle(rpc.MethodMessageScheduledSendNow, d.scheduledSendNow)
-	d.srv.SetMethodTimeout(rpc.MethodMessageScheduledSendNow, 600*time.Second)
 	d.handle(rpc.MethodMessageSend, d.messageSend)
 	d.handle(rpc.MethodMessageSendMedia, d.messageSendMedia)
-	d.srv.SetMethodTimeout(rpc.MethodMessageSendMedia, 600*time.Second)
 	d.handle(rpc.MethodMessageEdit, d.messageEdit)
 	d.handle(rpc.MethodMessageDelete, d.messageDelete)
 	d.handle(rpc.MethodMessageForward, d.messageForward)
-	d.srv.SetMethodTimeout(rpc.MethodMessageForward, 600*time.Second)
 	d.handle(rpc.MethodMessageReact, d.messageReact)
 	d.handle(rpc.MethodMessagePin, d.messagePin)
 	d.handle(rpc.MethodMessageUnpin, d.messageUnpin)
@@ -650,9 +644,7 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodMessageContext, d.messageContext)
 	d.handle(rpc.MethodMessageExportLocal, d.messageExportLocal)
 	d.handle(rpc.MethodMessageExportMonth, d.messageExportMonth)
-	d.srv.SetMethodTimeout(rpc.MethodMessageExportMonth, 600*time.Second)
 	d.handle(rpc.MethodMessageExportVerify, d.messageExportVerify)
-	d.srv.SetMethodTimeout(rpc.MethodMessageExportVerify, 600*time.Second)
 	d.handle(rpc.MethodMessageComments, d.messageComments)
 	d.handle(rpc.MethodMessageLink, d.messageLink)
 	d.handle(rpc.MethodChatDraftGet, d.draftGet)
@@ -687,6 +679,9 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodChatFullStatus, d.chatFullStatus)
 	d.handle(rpc.MethodChatFullCancel, d.chatFullCancel)
 	d.registerMessageExtras()
+	for method, timeout := range rpc.MethodTimeouts {
+		d.srv.SetMethodTimeout(method, timeout)
+	}
 }
 
 func (d *daemon) ping(context.Context, json.RawMessage) (any, error) {
