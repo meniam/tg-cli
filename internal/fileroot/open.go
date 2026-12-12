@@ -21,6 +21,8 @@ var (
 	ErrInvalidLimit = errors.New("file size limit must be positive")
 )
 
+var afterStatHook func(string)
+
 // Open returns one opened file and its size. The caller owns the descriptor.
 // No candidate path is inspected before lexical membership is established.
 func Open(roots []string, path string, maxSize int64) (*os.File, int64, error) {
@@ -72,6 +74,9 @@ func open(roots []string, path string, maxSize int64, openFile func(string) (*os
 		}
 		if !before.Mode().IsRegular() {
 			return nil, 0, ErrNotRegular
+		}
+		if afterStatHook != nil {
+			afterStatHook(path)
 		}
 		file, err := openFile(path)
 		if errors.Is(err, os.ErrNotExist) {
