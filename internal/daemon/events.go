@@ -28,7 +28,7 @@ func eventCursor(id int64, pts, qts, date int) string {
 func (d *daemon) cursor(ctx context.Context, id int64) string {
 	client := d.telegram(ctx)
 	release := func() {}
-	if d.opts.NewTelegram != nil {
+	if _, leased := ctx.Value(telegramContextKey{}).(Telegram); d.opts.NewTelegram != nil && !leased {
 		var err error
 		ctx, client, release, err = d.acquireTelegram(ctx)
 		if err != nil {
@@ -284,8 +284,18 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 		if d.getAuthLost() != "" || !d.account.authorized() {
 			return rpc.ReplayPlan{}, rpc.NewError(rpc.CodeNotAuthorized, "not logged in")
 		}
-	} else if err := d.requireAccount(ctx); err != nil {
-		return rpc.ReplayPlan{}, err
+	} else {
+		if d.opts.NewTelegram != nil {
+			leasedCtx, client, release, err := d.acquireTelegram(ctx)
+			if err != nil {
+				return rpc.ReplayPlan{}, err
+			}
+			defer release()
+			ctx = context.WithValue(leasedCtx, telegramContextKey{}, client)
+		}
+		if err := d.requireAccount(ctx); err != nil {
+			return rpc.ReplayPlan{}, err
+		}
 	}
 	filter := rpc.EventFilter{Types: params.Types, Topic: params.Topic}
 	storeFilter := store.EventFilter{Types: params.Types}
