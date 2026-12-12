@@ -302,7 +302,12 @@ func (d *daemon) messageInlineQuery(ctx context.Context, raw json.RawMessage) (a
 	if bot.Type != "bot" {
 		return nil, rpc.NewError(rpc.CodeInvalidParams, "inline query requires a bot")
 	}
+	releaseAccess, err := d.lockAccess(writeCheck(chatID, bot.ID))
+	if err != nil {
+		return nil, err
+	}
 	result, err := d.telegram(ctx).InlineQuery(ctx, ref, botRef, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -357,10 +362,15 @@ func (d *daemon) messagePress(ctx context.Context, raw json.RawMessage) (any, er
 	if p.ID <= 0 || (p.Button == nil) == (p.Text == nil) || p.Button != nil && *p.Button < 0 {
 		return nil, rpc.NewError(rpc.CodeInvalidParams, "invalid message id or button selection")
 	}
-	ref, _, err := d.writeReference(ctx, p.Chat, true)
+	ref, id, err := d.writeReference(ctx, p.Chat, true)
 	if err != nil {
 		return nil, err
 	}
+	release, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return d.telegram(ctx).PressButton(ctx, ref, p)
 }
 func (d *daemon) chatAutoDelete(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -380,7 +390,13 @@ func (d *daemon) chatAutoDelete(ctx context.Context, raw json.RawMessage) (any, 
 	if p.DryRun {
 		return result, nil
 	}
-	if err := d.telegram(ctx).SetAutoDelete(ctx, ref, period); err != nil {
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
+	err = d.telegram(ctx).SetAutoDelete(ctx, ref, period)
+	releaseAccess()
+	if err != nil {
 		return nil, err
 	}
 	return result, nil

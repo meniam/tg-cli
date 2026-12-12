@@ -256,7 +256,12 @@ func (d *daemon) chatAdmin(ctx context.Context, action string, raw json.RawMessa
 			a := utf8.RuneCountInString(about)
 			return adminDryRun{DryRun: true, Action: action, Count: 1, TitleLength: &n, AboutLength: &a, Type: p.Type}, nil
 		}
+		release, err := d.lockAccess(createCheck)
+		if err != nil {
+			return nil, err
+		}
 		result, err := api.CreateChat(ctx, rpc.ChatCreateParams{Title: *p.Title, About: about, Type: p.Type})
+		release()
 		if err != nil {
 			return nil, err
 		}

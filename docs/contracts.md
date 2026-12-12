@@ -131,6 +131,10 @@ The common Telegram error mapper turns `PREMIUM_ACCOUNT_REQUIRED` into exit code
 
 Inline queries require write access to the destination and visibility of the bot. The Daemon retains query and result IDs for the destination for 60 to 600 seconds; sending checks that association and does not automatically repeat the Telegram request. Media replacement checks the original message and allowed file root before upload. Sticker sets are read independently of chat access; sending requires write access. Search and installed-set responses omit animation and video properties because their single Telegram response does not provide them. These commands are described in [the command reference](cli/buttons-stickers-auto-delete.md).
 
+Access changes are ordered with Telegram writes: revoking `write`, `dialogs`,
+`sessions`, `create` or `profile` waits for an ongoing protected call. The next
+call checks the new policy.
+
 ## Media downloads
 
 `message download` checks the owner's `downloads` roots and the output directory
