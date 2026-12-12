@@ -1,65 +1,51 @@
 ---
-title: Send a message or report from a script
+title: Send a text report
 task: «отправь в чат», «пришли результат в телегу», «уведоми меня о X», «отправь отчёт в чат»
 writes: true
 access: [write]
-commands: [message send, chat resolve]
+commands: [message send, message get]
 live_checked: 2026-11-14
 tags: [writing, sending, notifications]
 ---
 
-# Send a message or report from a script
+# Send a text report
 
 ## When to use
 
-The user directly asks to deliver text to Telegram (to a chat the user names). This is a write: other participants see it as an action of a live person. Send files with [send-media](send-media.md).
+The user asks to send text to a specific Telegram chat.
 
 ## Prepare
 
-- The chat is found ([find-chat](find-chat.md)) and enabled by the owner in `access.write`.
-- The user confirmed the recipient and the text in the current task. Permission for one send does not extend to the next.
+Resolve the recipient with [find-chat](find-chat.md) and check `access.write`. Replace `@release_team` with that chat and use one fresh key for this delivery. The key in the example is a placeholder.
 
 ## Commands
 
-Preview first. This block sends nothing:
+1. Preview the exact text and verify the destination in the result.
 
-```bash
-tg chat resolve @release_team
-tg message send @release_team --dry-run --text "Deploy 42 is green" --idempotency-key <fresh-key>
-```
+   ```bash
+   tg message send @release_team --dry-run --text "Deploy 42 is green" --idempotency-key example-report-key
+   ```
 
-After the user confirms the recipient and the text, send once, with a key:
+2. After the user confirms the recipient and text, send once with the same key.
 
-```bash
-tg message send @release_team --text "Deploy 42 is green" --idempotency-key <fresh-key>
-```
+   ```bash
+   tg message send @release_team --text "Deploy 42 is green" --idempotency-key example-report-key
+   ```
 
-Variant, long text from stdin. Preview it with `--dry-run` and the same recipient and options, get the confirmation, then send once:
+3. Read the message using the ID from the send response. The example uses `4102`.
 
-```bash
-printf '%s' "$report" | tg message send @release_team --idempotency-key <fresh-key>
-```
-
-Variant, formatted text. Preview it with `--dry-run`, get the confirmation, then send once:
-
-```bash
-tg message send @release_team --parse markdown --text '**Deploy** _is green_' --idempotency-key <fresh-key>
-```
+   ```bash
+   tg message get @release_team 4102
+   ```
 
 ## Notes
 
-- `--dry-run` checks access, length and mode and returns `dry_run: true`. Telegram does not change.
-- Use one fresh `--idempotency-key` per intended delivery (`<fresh-key>` is a placeholder: replace it with a new value; a reused key replays an earlier result or fails with exit 2), show it in the preview, and reuse it only to retry that same delivery. `--idempotency-key` (1–64 characters `A-Za-z0-9._:-`) makes a retry safe: the same key with the same parameters returns the saved result with `replayed: true`.
-- Text from stdin does not appear in `ps` or in shell history. The limit is 4096 code points.
-- The response is `{chat_id, id, date}`.
+The preview returns `dry_run: true`. The send returns `chat_id`, `id` and `date`.
 
 ## Pitfalls
 
-- Exit code 9: the chat is not in `access.write`. Tell the user to ask the owner; do not ask for the passphrase.
-- Exit code 6: `FLOOD_WAIT`, the tool does not retry writes, do not spin retries.
-- Timeout or network error: the message may have gone out. Read `message history <chat> --limit 3`, then decide about a retry (or retry with the same key).
-- Put a negative id after `--`.
+For `flood_wait`, timeout or another failed write, follow [write recovery](../references/safety.md#write-recovery) before deciding whether to send again.
 
 ## Verify
 
-`tg message get <chat> <id>` with the id from the response returns the sent text.
+Check that the returned chat, message ID and text match the requested delivery.

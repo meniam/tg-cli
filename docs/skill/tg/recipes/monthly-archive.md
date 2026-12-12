@@ -45,7 +45,7 @@ tg message export-month @release_team --month 2026-10 --output /path/to/tg-archi
 Verify the directory printed in `data.dir` of that answer (replace `ARCHIVE_DIR` with it):
 
 ```bash
-tg message export-verify "ARCHIVE_DIR" && (cd "ARCHIVE_DIR" && shasum -a 256 -c SHA256SUMS)
+tg message export-verify "ARCHIVE_DIR"
 ```
 
 ## Notes
@@ -57,11 +57,11 @@ tg message export-verify "ARCHIVE_DIR" && (cd "ARCHIVE_DIR" && shasum -a 256 -c 
 ## Pitfalls
 
 - `sync.month_start_covered` in the manifest only says that the saved load reached the start of the month. It does not prove the completeness of the Telegram history.
-- Treat the archive as intact only when both hold: `export-verify` exits with code 0 and `data.ok` is `true`. The outer `ok` of the envelope does not show an integrity failure, so read `data.ok`; if either one fails, the archive is not verified.
+- See [output and errors](../references/errors.md) for the distinction between `data.ok` and the envelope.
 - No root in `downloads`: exit code 9. Tell the user what to add.
-- The Daemon has no schedule: repeat it monthly with an external scheduler.
+- The Daemon has no monthly export schedule.
 - Not verified on a live account (`FEATURES.md`, 13.4): only the code and tests are verified.
 
 ## Verify
 
-`export-verify` exits with code 0 and `data.ok` is `true`, `files[].chat_id` matches the requested chats, and `shasum -c` finds no mismatches.
+Require exit code 0, `data.ok: true` and the requested chat IDs in the manifest. For an independent checksum check, compare the archive files against `SHA256SUMS` as described in [History](../references/history.md#monthly-archive).

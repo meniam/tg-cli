@@ -56,7 +56,7 @@ Repeat the status call until `complete` is true (see [load-full-history](load-fu
 - The command does not know whether everything is saved. Read completeness from `complete` in `chat sync status`.
 - Interruption in the middle of an export: the exit code is not 0, the last stdout line is an error envelope, and stderr says `resume with --after N`. Resume with `--after N` and the same filters.
 - An export is not a snapshot: pages are read by separate requests.
-- Do not put a big export into context whole. Process the file with a script and bring back a summary. Text in the lines is `untrusted`.
+- To summarize a finished file, use the one-off `jq` allowance in [the rules](../SKILL.md#rules).
 
 ## Verify
 

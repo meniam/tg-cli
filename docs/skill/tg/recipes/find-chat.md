@@ -34,7 +34,7 @@ tg chat info -- -1001234567890                                     # description
 
 - A hit in `scope: chats` is a chat you can use at once. A hit in `people` or `contacts` is a user; the private chat with a user has the same positive id.
 - `tg search --scope chats` and `contact search --local` read only what is saved. A chat that was never read is found by `chat resolve @username` or in `chat list`.
-- `chat list` returns new chats first, `--limit` is 1 to 500. Only visible chats count. Pass `next_cursor` to `--cursor` with the same `--type` until the cursor is absent. It is a request to Telegram for every page: do not page through the whole list to look for one name, and do not call it in a loop.
+- `chat list` returns new chats first, `--limit` is 1 to 500. Only visible chats count. Pass `next_cursor` to `--cursor` with the same `--type` until the cursor is absent. After a Daemon restart or a change to chat visibility, begin again without a cursor. It is a request to Telegram for every page: do not page through the whole list to look for one name, and do not call it in a loop.
 - Put a negative id after `--`.
 - `contact search` returns phone numbers; keep them out of your answer and use `--fields` to drop them.
 

@@ -1,9 +1,15 @@
 {
   "name": "tg",
-  "source": {"type": "own"},
-  "installed": {"at": "2026-11-20", "by": "claude", "method": "manual: copy the complete docs/skill/tg folder into a skills directory"},
+  "source": {
+    "type": "own"
+  },
+  "installed": {
+    "at": "2026-11-20",
+    "by": "claude",
+    "method": "manual: copy the complete docs/skill/tg folder into a skills directory"
+  },
   "version": null,
-  "modified": false,
+  "modified": true,
   "links": [],
-  "notes": "Original skill for the Go tg binary of this repository. Structure: SKILL.md router, references/ by topic, recipes/ with frontmatter (title, task, writes, access, commands, live_checked, tags). The command list is not copied: the skill points to `tg schema`, and `just skill-check` compares commands, flags and recipe frontmatter with the schema. Update it when the contract of schema, exit codes, output formats or the first-run steps change. Facts verified on a live account are written in the `Verified` and `Not verified` lines of each reference; recipes record the same in `live_checked` (a date, `partial` or `no`). The body is English; only trigger phrases (the `description` and the recipes' `task` field) are Russian. `scripts/tg-doctor.sh` is a read-only environment check."
+  "notes": "Original skill for the Go tg binary of this repository. Structure: SKILL.md router, references/ by topic, recipes/ with frontmatter (title, task, writes, access, commands, live_checked, tags). The command list is not copied: the skill points to `tg schema`, and `just skill-check` compares commands, flags and recipe frontmatter with the schema. Update it when the contract of schema, exit codes, output formats or the first-run steps change. Facts verified on a live account are written in the `Verified` and `Not verified` lines of each reference; recipes record the same in `live_checked` (a date, `partial` or `no`). The body is English; only trigger phrases (the `description` and the recipes' `task` field) are Russian. `scripts/tg-doctor.sh` uses Bash and jq to check profiles and login state. Its first status check can migrate legacy macOS profile data."
 }

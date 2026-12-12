@@ -16,7 +16,7 @@ A load was started earlier and the user asks what is running, how far it is, or 
 
 ## Prepare
 
-The Daemon is running. Looking needs no login. Stopping changes only the queue; messages already saved stay.
+Use a running Daemon. Listing jobs and cancelling all work without login. Cancelling one chat requires login. A per-chat status lookup may also need login if the Daemon has no retained job for that chat.
 
 ## Commands
 
@@ -49,4 +49,4 @@ tg chat sync cancel --all           # every queued job and the running one; answ
 
 ## Verify
 
-`tg chat sync status` shows the cancelled jobs as `cancelled`, or an empty list when nothing is left; `cancel --all` answers `cancelled: N`.
+Check that the target jobs are no longer active. `cancel --all` returns `cancelled: N`; the list can still show entries with `state: cancelled`. A later scheduled job can appear with `source: background`.

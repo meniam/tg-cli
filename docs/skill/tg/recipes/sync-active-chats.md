@@ -16,7 +16,7 @@ The user wants two or more chats loaded: the chats they named, people they wrote
 
 ## Prepare
 
-The Daemon is running and the login exists. This is a bulk operation: run it only on request, and show the user the dry run first. Tell the user that the database grows and the Daemon makes many requests to Telegram, one chat at a time.
+Use a running Daemon with a logged-in account. The load adds messages to the local database and makes requests to Telegram.
 
 Choose how the chats are given. They exclude each other (exit code 2):
 
@@ -34,7 +34,7 @@ Named chats. Look first, nothing is queued:
 tg chat sync queue @anna @boris @release_team --months 1 --dry-run
 ```
 
-After the user agrees, run the same command without `--dry-run`:
+After approval, submit the batch with the same filters:
 
 ```bash
 tg chat sync queue @anna @boris @release_team --months 1
@@ -72,7 +72,7 @@ The `jq` line only ranks; the load itself still goes through the queue. `my_mess
 See which people the account lists and when each last wrote (`last_message_date`), with no load:
 
 ```bash
-tg chat list --type user --limit 500 --fields chats.id,chats.title,chats.last_message_date
+tg chat list --type user --limit 500 --fields next_cursor,chats.id,chats.title,chats.last_message_date
 ```
 
 Other batches by filter:
@@ -107,4 +107,4 @@ tg chat sync cancel --all
 
 ## Verify
 
-`tg chat sync status` lists the jobs, and `tg status` shows `History sync · N jobs` with the chat names. When all are `done`, the HISTORY coverage grows (`tg status`), and `tg chat overview` shows the saved span of each chat.
+Take chat IDs from the actual queue response and check those jobs. Each successful job reaches `done` with either `depth_reached: true` or `complete: true`. Report any `failed` or `cancelled` jobs separately.
