@@ -78,8 +78,10 @@ type chatFullSyncManager struct {
 	queue []store.FullSyncChat
 	// runID identifies the current run, so a late result of a cancelled run
 	// cannot overwrite the state of the next one.
-	runID    int
-	stopOnce sync.Once
+	runID     int
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	stopOnce  sync.Once
 }
 
 // newChatFullSyncManager builds the manager of one daemon run. nil parts are taken
@@ -207,7 +209,14 @@ func (m *chatFullSyncManager) start(ctx context.Context, chat string, refresh bo
 	if m.ctx.Err() != nil {
 		return rpc.ChatFullJob{}, rpc.NewError(rpc.CodeBusy, "the daemon is stopping")
 	}
+	if m.hasActiveLocked() {
+		return m.job, nil
+	}
 	m.runID++
+	if m.runCancel != nil {
+		m.runCancel()
+	}
+	m.runCtx, m.runCancel = context.WithCancel(m.ctx)
 	now := m.now()
 	m.job = rpc.ChatFullJob{State: rpc.ChatFullQueued, Total: len(queue), StartedAt: now, UpdatedAt: now}
 	m.queue = queue
@@ -275,6 +284,9 @@ func (m *chatFullSyncManager) cancelJob() rpc.ChatFullJob {
 		m.job.State = rpc.ChatFullCancelled
 		m.job.UpdatedAt = m.now()
 		m.queue = nil
+		if m.runCancel != nil {
+			m.runCancel()
+		}
 		// The worker checks the run id after every request, so it stops after the
 		// current chat instead of mid-request.
 		m.runID++
@@ -309,11 +321,16 @@ func (m *chatFullSyncManager) run() {
 		m.job.CurrentChatID = &chat.ID
 		m.job.UpdatedAt = m.now()
 		runID := m.runID
+		runCtx := m.runCtx
 		m.mu.Unlock()
 
-		m.runChat(chat, runID)
+		m.runChat(chat, runID, runCtx)
 
 		m.mu.Lock()
+		if m.runID != runID {
+			m.mu.Unlock()
+			continue
+		}
 		m.job.CurrentChatID = nil
 		if len(m.queue) == 0 && m.job.State == rpc.ChatFullRunning {
 			m.job.State = rpc.ChatFullDone
@@ -332,7 +349,7 @@ func (m *chatFullSyncManager) run() {
 
 // runChat reads one chat, honouring the access lists before and after the request,
 // and records the outcome both in the job and in the database.
-func (m *chatFullSyncManager) runChat(chat store.FullSyncChat, runID int) {
+func (m *chatFullSyncManager) runChat(chat store.FullSyncChat, runID int, runCtx context.Context) {
 	if m.allowed != nil && !m.allowed(chat.ID) {
 		// A chat the owner closed is not requested and not counted as failed.
 		m.mu.Lock()
@@ -348,16 +365,21 @@ func (m *chatFullSyncManager) runChat(chat store.FullSyncChat, runID int) {
 		m.recordFailure(chat.ID, runID, err)
 		return
 	}
-	defer release()
 	if !m.stillWanted(runID) {
+		release()
 		return
 	}
 	info, err := client.ChatFull(ctx, chat.ID)
+	var remaining time.Duration
 	if err != nil {
 		// The throttle of the account pauses itself on a FLOOD_WAIT, so the
 		// remaining pause is the wait the job reports.
-		if remaining := client.FloodWaitRemaining(); remaining > 0 {
-			m.waitFlood(chat, runID, client, remaining)
+		remaining = client.FloodWaitRemaining()
+	}
+	release()
+	if err != nil {
+		if remaining > 0 {
+			m.waitFlood(chat, runID, runCtx, remaining)
 			return
 		}
 		m.recordFailure(chat.ID, runID, err)
@@ -372,7 +394,7 @@ func (m *chatFullSyncManager) runChat(chat store.FullSyncChat, runID int) {
 // waitFlood reports the wait and retries the chat once it is over, which is what
 // the throttle of the account already controls. A cancel during the wait stops the
 // job without the request.
-func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, client chatFullTelegram, remaining time.Duration) {
+func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, runCtx context.Context, remaining time.Duration) {
 	m.mu.Lock()
 	if m.runID != runID || m.job.State != rpc.ChatFullRunning {
 		m.mu.Unlock()
@@ -382,7 +404,7 @@ func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, clie
 	m.job.WaitSeconds = int((remaining + time.Second - 1) / time.Second)
 	m.job.UpdatedAt = m.now()
 	m.mu.Unlock()
-	if !m.clock.Sleep(m.ctx, remaining) {
+	if !m.clock.Sleep(runCtx, remaining) {
 		return
 	}
 	m.mu.Lock()
@@ -394,7 +416,7 @@ func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, clie
 	m.job.WaitSeconds = 0
 	m.job.UpdatedAt = m.now()
 	m.mu.Unlock()
-	ctx, again, release, err := m.telegram(m.ctx)
+	ctx, again, release, err := m.telegram(runCtx)
 	if err != nil {
 		m.recordFailure(chat.ID, runID, err)
 		return

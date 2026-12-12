@@ -200,7 +200,7 @@ func TestContactsAllowedWritesAndSearch(t *testing.T) {
 }
 
 func TestContactListCanceledWhileLocked(t *testing.T) {
-	d := &daemon{}
+	d, _, _, _ := accessTestDaemon(t)
 	if err := d.contactsMu.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -323,4 +323,93 @@ func TestPersonWriteChecksAccountBeforeHiddenID(t *testing.T) {
 	}
 	closed, unknown := call("42"), call("999")
 	sameRPCError(t, closed, unknown)
+}
+
+type blockingContactsFake struct {
+	*usersFake
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (f *blockingContactsFake) Contacts(ctx context.Context) ([]rpc.Contact, error) {
+	close(f.entered)
+	select {
+	case <-f.resume:
+		return f.contacts, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestLocalContactListDuringBackgroundSync(t *testing.T) {
+	d, base, _, _ := accessTestDaemon(t)
+	f := &blockingContactsFake{usersFake: &usersFake{fakeTelegram: base}, entered: make(chan struct{}), resume: make(chan struct{})}
+	d.opts.Telegram = f
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); d.syncContactsAfterLogin(ctx, make(chan struct{})) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-f.entered:
+	case <-time.After(time.Second):
+		t.Fatal("sync did not start")
+	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer readCancel()
+	_, err := d.contactList(readCtx, params(t, rpc.ContactListParams{Local: true}))
+	if err != nil {
+		t.Fatalf("local list during sync: %v", err)
+	}
+}
+
+type blockingPhoneFake struct {
+	*phoneFake
+	entered  chan struct{}
+	resume   chan struct{}
+	resolved chan struct{}
+}
+
+func (f *blockingPhoneFake) Resolve(ctx context.Context, ref chatref.Ref) (rpc.Chat, error) {
+	result, err := f.phoneFake.Resolve(ctx, ref)
+	f.resolved <- struct{}{}
+	return result, err
+}
+
+func (f *blockingPhoneFake) ResolvePhone(ctx context.Context, _ string) (rpc.Chat, error) {
+	close(f.entered)
+	select {
+	case <-f.resume:
+		return rpc.Chat{ID: 77, Type: "user"}, nil
+	case <-ctx.Done():
+		return rpc.Chat{}, ctx.Err()
+	}
+}
+
+func TestPhoneResolveWaitIsCancellable(t *testing.T) {
+	d, base, _, _ := accessTestDaemon(t)
+	f := &blockingPhoneFake{phoneFake: &phoneFake{usersFake: &usersFake{fakeTelegram: base}, missing: true}, entered: make(chan struct{}), resume: make(chan struct{}), resolved: make(chan struct{}, 2)}
+	d.opts.Telegram = f
+	firstDone := make(chan struct{})
+	go func() { defer close(firstDone); _, _, _ = d.resolveProfilePerson(context.Background(), "+15551234567") }()
+	defer func() { close(f.resume); <-firstDone }()
+	select {
+	case <-f.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first resolve did not start")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := d.resolveProfilePerson(ctx, "+15551234567"); done <- err }()
+	<-f.resolved
+	<-f.resolved
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("cancelled resolve blocked")
+	}
 }

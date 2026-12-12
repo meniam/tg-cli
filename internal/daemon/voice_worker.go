@@ -109,7 +109,7 @@ type VoiceEngine interface {
 	// "vad". An empty list means the engine is ready. It runs no program.
 	Missing(ffmpeg string) []string
 	// Convert turns a media file into a 16 kHz mono WAV.
-	Convert(ctx context.Context, ffmpeg, in, out string, timeout time.Duration) error
+	Convert(ctx context.Context, ffmpeg, in, out string, timeout time.Duration, maxBytes int64) error
 	// Transcribe recognises the speech of a WAV file.
 	Transcribe(ctx context.Context, wav string, threads int, timeout time.Duration) ([]VoiceSegment, error)
 	// WavSeconds is the length of a WAV file in seconds.
@@ -149,6 +149,11 @@ type voiceRun struct {
 	stage     string // guarded by the worker mutex
 }
 
+type pendingVoiceUsage struct {
+	day   string
+	bytes int64
+}
+
 // voiceWorker is the single worker of the voice queue. One goroutine takes the
 // queued jobs one at a time. It exists for every daemon, but its goroutine runs
 // only when voice_transcription.enabled is on, or after the first manual job.
@@ -180,6 +185,8 @@ type voiceWorker struct {
 	doneDay         string
 	doneToday       int
 	lastFailure     string
+	pendingUsage    []pendingVoiceUsage
+	manualPending   bool
 }
 
 // newVoiceWorker builds the worker; start launches it. A nil clock means the
@@ -319,11 +326,10 @@ func (w *voiceWorker) cleanTemp() {
 }
 
 // idle waits for a signal, the sleep timer, or the end of the daemon. A worker
-// that runs only for manual jobs has no timer: it looks at the queue when a
-// command wakes it.
+// that runs only for manual jobs sets a timer while a manual job is waiting.
 func (w *voiceWorker) idle(ctx context.Context, sleep time.Duration) {
 	var timer <-chan time.Time
-	if sleep > 0 && w.cfg.Enabled {
+	if sleep > 0 && (w.cfg.Enabled || w.manualPending) {
 		t := w.clock.NewTimer(sleep)
 		defer t.Stop()
 		timer = t.C()
@@ -382,6 +388,7 @@ func (w *voiceWorker) pass(ctx context.Context) (time.Duration, bool) {
 		return voiceIdleInterval, false
 	}
 	if !ok {
+		w.manualPending = false
 		// An empty queue ends the pauses: nothing waits for them.
 		w.setPause("", time.Time{})
 		return voiceIdleInterval, false
@@ -397,9 +404,11 @@ func (w *voiceWorker) pass(ctx context.Context) (time.Duration, bool) {
 		return max(until.Sub(now), time.Second), false
 	}
 	if out := w.process(ctx, job); out.release {
+		w.manualPending = job.Source == store.VoiceSourceManual
 		// The job went back: looking again at once would find it again.
 		return voiceIdleInterval, false
 	}
+	w.manualPending = false
 	return 0, true
 }
 

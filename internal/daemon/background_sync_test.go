@@ -765,3 +765,31 @@ func TestBackgroundScheduleSkips(t *testing.T) {
 type notReadyTelegram struct{ *schedTelegram }
 
 func (*notReadyTelegram) Ready() <-chan struct{} { return make(chan struct{}) }
+
+func TestWindowEndChangeStopsRunningLoad(t *testing.T) {
+	cfg := schedConfig()
+	env := newSchedEnv(t, cfg, schedAt(0, 9, 0))
+	env.chat(1, "user", 0)
+	blocked := make(chan struct{})
+	env.tg.page = func(ctx context.Context, _ chatref.Ref, _ int) (rpc.HistoryPage, error) {
+		close(blocked)
+		<-ctx.Done()
+		return rpc.HistoryPage{}, ctx.Err()
+	}
+	env.start()
+	runAt := schedAt(0, 9, 40)
+	awaitCond(t, "initial timer", func() bool { return env.clock.hasTimerAt(runAt) })
+	env.clock.AdvanceTo(runAt)
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("load did not start")
+	}
+	cfg.WindowEnd = 10 * time.Hour
+	env.d.background.setConfig(cfg)
+	awaitCond(t, "updated end timer", func() bool { return env.clock.hasTimerAt(schedAt(0, 10, 0)) })
+	st := env.jump(schedAt(0, 10, 0))
+	if st.LastResult != rpc.BackgroundSyncCancelled {
+		t.Fatalf("load after changed window: %+v", st)
+	}
+}
