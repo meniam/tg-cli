@@ -14,6 +14,13 @@ var MethodTimeouts = map[string]time.Duration{
 	MethodMessageTranscribe:       630 * time.Second,
 }
 
+// SetLongMethodTimeouts registers deadlines after all handlers are installed.
+func (s *Server) SetLongMethodTimeouts() {
+	for method, timeout := range MethodTimeouts {
+		s.SetMethodTimeout(method, timeout)
+	}
+}
+
 // CLITimeout leaves time for the daemon to return its timeout error.
 func CLITimeout(method string, def time.Duration) time.Duration {
 	if timeout, ok := MethodTimeouts[method]; ok {

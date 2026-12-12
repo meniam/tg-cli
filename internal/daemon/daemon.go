@@ -679,9 +679,7 @@ func (d *daemon) register() {
 	d.handle(rpc.MethodChatFullStatus, d.chatFullStatus)
 	d.handle(rpc.MethodChatFullCancel, d.chatFullCancel)
 	d.registerMessageExtras()
-	for method, timeout := range rpc.MethodTimeouts {
-		d.srv.SetMethodTimeout(method, timeout)
-	}
+	d.srv.SetLongMethodTimeouts()
 }
 
 func (d *daemon) ping(context.Context, json.RawMessage) (any, error) {
