@@ -149,9 +149,9 @@ Out of scope (с причиной):
 - Где: `internal/rpc/frame.go:68` (`write` вызывает `writeWithTimeout(v, 0)`), `frame.go:80` (`f.mu.Lock()` без контекста), `frame.go:90`; слот освобождается после записи: `internal/rpc/server.go:250–252`, `server.go:281–286`; `ServeConn` ждёт `wg.Wait()` до `c.Close()`: `server.go:199–203`.
 - Сценарий: два клиента шлют по 8 запросов с большими ответами и не читают сокет; запись зависает, все 16 слотов заняты навсегда, `ping`, `status` и `shutdown` получают `busy`.
 - Исправление:
-  - [ ] `frameWriter` получает предел записи ответа `responseWriteTimeout = 10 * time.Second` и применяет `SetWriteDeadline` к каждой записи, включая ответы и ошибки `readLoop`; ожидание `mu` заменяется на канал-семафор с `select` по таймеру, чтобы ожидание права записи тоже было ограничено.
-  - [ ] Ошибка записи или таймаут закрывают соединение (`sc.c.Close()`), как сейчас при ошибке записи.
-  - [ ] `ServeConn` после выхода `readLoop` по EOF закрывает транспорт (`c.Close()`) до `wg.Wait()`; отменённые обработчики выходят с ошибкой записи.
+  - [x] `frameWriter` получает предел записи ответа `responseWriteTimeout = 10 * time.Second` и применяет `SetWriteDeadline` к каждой записи, включая ответы и ошибки `readLoop`; ожидание `mu` заменяется на канал-семафор с `select` по таймеру, чтобы ожидание права записи тоже было ограничено.
+  - [x] Ошибка записи или таймаут закрывают соединение (`sc.c.Close()`), как сейчас при ошибке записи.
+  - [x] `ServeConn` после выхода `readLoop` по EOF закрывает транспорт (`c.Close()`) до `wg.Wait()`; отменённые обработчики выходят с ошибкой записи.
 - Тест (падает до правки): `internal/rpc/server_test.go` `TestUnreadResponsesFreeSlots`: сервер на `net.Pipe` или Unix-сокете в `t.TempDir()`, обработчик возвращает ответ 900 КиБ, 2 клиента по 8 запросов не читают; через `responseWriteTimeout` (в тесте переопределён на 100 мс) третий клиент получает ответ на `ping`. До правки третий клиент получает `busy`.
 
 ### R2 (P1). Число незавершённых соединений не ограничено; `Accept` с ошибкой останавливает Daemon
@@ -159,9 +159,9 @@ Out of scope (с причиной):
 - Где: `internal/rpc/server.go:168–179` (горутина на соединение, `return err` из `Serve`), `frame.go:32` (чтение без дедлайна); остановка: `internal/daemon/daemon.go:1003–1006`.
 - Сценарий: локальный процесс открывает тысячи соединений без перевода строки; дескрипторы кончаются, `Accept` возвращает `EMFILE`, `Serve` выходит, Daemon останавливается.
 - Исправление:
-  - [ ] Лимит одновременных соединений `MaxConnections = 64`: лишнее соединение получает одну строку ошибки `busy` и закрывается.
-  - [ ] Дедлайн чтения незавершённого кадра: после первого байта строки кадр должен прийти за `frameReadTimeout = 30 * time.Second`; простой между кадрами не ограничен (подписка `message watch` живёт долго).
-  - [ ] Временная ошибка `Accept` (`net.Error` с `Timeout()`, `EMFILE`, `ENFILE`) даёт паузу 5 мс, удваивая до 1 с, и цикл продолжается; `Serve` выходит только при закрытии.
+  - [x] Лимит одновременных соединений `MaxConnections = 64`: лишнее соединение получает одну строку ошибки `busy` и закрывается.
+  - [x] Дедлайн чтения незавершённого кадра: после первого байта строки кадр должен прийти за `frameReadTimeout = 30 * time.Second`; простой между кадрами не ограничен (подписка `message watch` живёт долго).
+  - [x] Временная ошибка `Accept` (`net.Error` с `Timeout()`, `EMFILE`, `ENFILE`) даёт паузу 5 мс, удваивая до 1 с, и цикл продолжается; `Serve` выходит только при закрытии.
 - Тест: `TestAcceptErrorDoesNotStopServe` с listener-обёрткой, которая один раз возвращает `syscall.EMFILE`: до правки `Serve` возвращает ошибку. `TestConnectionLimit`: 65-е соединение получает `busy`.
 - Контракт: `docs/contracts.md:8` получает строку о лимите 64 соединений и 30 с на кадр.
 
@@ -170,7 +170,7 @@ Out of scope (с причиной):
 - Где: `internal/rpc/client.go:70–90` (`readLoop` кладёт событие в канал синхронно), размер `internal/rpc/hub.go:10` (1000); запись в stdout `internal/cli/watch_cmd.go:93`.
 - Сценарий: медленный обработчик `message watch` или зависший stdout заполняет очередь; `readLoop` перестаёт читать сокет, параллельный `Call` не получает ответ, разрыв сервера не замечен.
 - Исправление:
-  - [ ] При полной очереди `readLoop` закрывает подписку с `LaggedError` (курсор последнего доставленного события) и соединение, не блокируясь; поведение совпадает с серверным `lagged` из контракта («Live event stream»).
+  - [x] При полной очереди `readLoop` закрывает подписку с `LaggedError` (курсор последнего доставленного события) и соединение, не блокируясь; поведение совпадает с серверным `lagged` из контракта («Live event stream»).
 - Тест: `internal/rpc/client_test.go` `TestSlowSubscriberDoesNotBlockReader`: обработчик блокируется, сервер шлёт 1001 событие и затем ответ на `Call`; до правки `Call` ждёт до таймаута теста.
 
 ### R4 (P2). `auth.start` ждёт готовности клиента дольше 15 секунд
@@ -178,7 +178,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/login.go:84–107` (`select` по `client.Ready()` и `fctx`, `fctx` от `m.baseCtx` с `loginTimeout`), контракт `docs/contracts.md:92` (ожидание соединения до 15 с).
 - Сценарий: сеть недоступна; `auth login` ждёт до 120 с RPC-дедлайна вместо 15 с и `offline`.
 - Исправление:
-  - [ ] Ожидание `Ready()` ограничено `connectionWait` (15 с, `internal/daemon/connection.go:72`); по истечении `rpc.CodeOffline`.
+  - [x] Ожидание `Ready()` ограничено `connectionWait` (15 с, `internal/daemon/connection.go:72`); по истечении `rpc.CodeOffline`.
 - Тест: `internal/daemon/login_test.go` `TestLoginStartOfflineAfterConnectionWait` на fake clock: `Ready()` не закрывается, ответ `offline` через 15 с; до правки ответа нет до отмены контекста.
 
 ### R5 (P2). Ошибка ротации журнала навсегда выключает журнал
@@ -186,7 +186,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/journal.go:77–94` (`j.file = nil` до переименований), `journal.go:64–66` (`os.ErrClosed` навсегда).
 - Сценарий: временная ошибка `Rename` при ротации; все следующие записи `request` теряются до перезапуска, контракт «один record на запрос» нарушен.
 - Исправление:
-  - [ ] При ошибке ротации `rotate` снова открывает `j.path` на дозапись (`open`) и возвращает ошибку один раз; следующая запись пробует ротацию снова не раньше чем через 1 минуту; ошибка пишется в stderr процесса.
+  - [x] При ошибке ротации `rotate` снова открывает `j.path` на дозапись (`open`) и возвращает ошибку один раз; следующая запись пробует ротацию снова не раньше чем через 1 минуту; ошибка пишется в stderr процесса.
 - Тест: `internal/daemon/journal_test.go` `TestJournalSurvivesFailedRotation`: каталог с файлом `daemon.log.2`, сделанным каталогом (переименование падает); после ошибки следующая `Write` успешна. До правки `os.ErrClosed`.
 
 ## Поток S2. Throttle и лимиты Telegram
@@ -266,9 +266,9 @@ Out of scope (с причиной):
 - Где: `internal/daemon/chat_full_sync.go:346–351` (`defer release()` до конца `runChat`), `:359–361`, `:385` (`m.clock.Sleep(m.ctx, ...)`), `:397` (второй lease при живом первом); отмена `:270–284` (будит `m.wake`, сон его не слушает); ожидание освобождения `internal/daemon/admission.go:87–108`; замена клиента `internal/daemon/restart.go:72`.
 - Сценарий: `ChatFull` получает `FLOOD_WAIT_3600`; перезапуск клиента (переход на WSS при `transport=auto`) через 30 с отменяет lease, но сон держит его час; все Telegram-операции отвечают `offline`. `chat full cancel` и новый `start` ждут тот же час.
 - Исправление:
-  - [ ] `runChat` отпускает lease сразу после `ChatFull` (явный `release()` вместо `defer` до конца), до `waitFlood`.
-  - [ ] Каждый запуск задачи получает `runCtx, runCancel := context.WithCancel(m.ctx)`; `cancelJob` и новый `start` вызывают `runCancel`; `waitFlood` спит на `runCtx`.
-  - [ ] Повтор после паузы берёт новый lease (`m.telegram(runCtx)`) и отпускает его после запроса.
+  - [x] `runChat` отпускает lease сразу после `ChatFull` (явный `release()` вместо `defer` до конца), до `waitFlood`.
+  - [x] Каждый запуск задачи получает `runCtx, runCancel := context.WithCancel(m.ctx)`; `cancelJob` и новый `start` вызывают `runCancel`; `waitFlood` спит на `runCtx`.
+  - [x] Повтор после паузы берёт новый lease (`m.telegram(runCtx)`) и отпускает его после запроса.
 - Тест (падает до правки): `internal/daemon/chat_full_sync_test.go` `TestChatFullFloodWaitReleasesLease`: fake client отвечает `FLOOD_WAIT` с остатком 1 ч, `drain` завершается за 1 с fake clock. `TestChatFullCancelInterruptsFloodWait`: `cancel` и новый `start` начинают новый чат без ожидания часа.
 - Контракт: `docs/contracts.md:207` дополняется: `cancel` прерывает и ожидание `FLOOD_WAIT`; пауза аккаунта остаётся.
 
@@ -277,7 +277,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/chat_full_sync.go:195–222` (проверка `hasActiveLocked` до `selectChats`, после нет).
 - Сценарий: два `start` одновременно видят idle; второй заменяет очередь и `runID` первого, часть работы теряется, чат A читается дважды.
 - Исправление:
-  - [ ] После `selectChats` под `m.mu` повторить `hasActiveLocked()` и вернуть `m.job` без изменений.
+  - [x] После `selectChats` под `m.mu` повторить `hasActiveLocked()` и вернуть `m.job` без изменений.
 - Тест: `TestConcurrentChatFullStartKeepsFirstJob`: `list` блокируется на канале, два `start` параллельно; второй возвращает задание первого, `runID` один.
 
 ### W3 (P2). Стартовая синхронизация контактов держит `contactsMu` и lease во время ожидания Telegram
@@ -285,8 +285,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/daemon.go:437–452` (lease и `contactsMu` на всё `syncContacts` с фоновой меткой), `internal/daemon/users.go:149`, `:264`, `:283`, `:327`, `:380`, `:411` (ожидатели той же блокировки, включая `contact list --local`).
 - Сценарий: фоновый `contacts.getContacts` ждёт в фоновой очереди или паузе; `contact list --local` ждёт блокировку до своего таймаута.
 - Исправление:
-  - [ ] Сетевой вызов `syncContacts` выполняется без `contactsMu`; под блокировкой только запись снимка в `store` с проверкой поколения (`contactsGen` растёт при каждой локальной записи контактов; снимок, начатый до роста, не перезаписывает новее).
-  - [ ] `contact list --local` не берёт `contactsMu` вовсе (только чтение `store`).
+  - [x] Сетевой вызов `syncContacts` выполняется без `contactsMu`; под блокировкой только запись снимка в `store` с проверкой поколения (`contactsGen` растёт при каждой локальной записи контактов; снимок, начатый до роста, не перезаписывает новее).
+  - [x] `contact list --local` не берёт `contactsMu` вовсе (только чтение `store`).
 - Тест: `internal/daemon/users_test.go` `TestLocalContactListDuringBackgroundSync`: fake `getContacts` блокируется; `contact list --local` отвечает за 100 мс. До правки ждёт.
 
 ### W4 (P1). `phoneResolveMu` не отменяется и держит слоты RPC
@@ -294,7 +294,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/users.go:184–186` (`sync.Mutex` на весь `ResolvePhone`), объявление `internal/daemon/daemon.go:117`.
 - Сценарий: один `resolvePhone` висит в сети до 120 с; 15 других поисков ждут mutex, их клиенты отключились, слоты RPC заняты, `status` и `shutdown` получают `busy`.
 - Исправление:
-  - [ ] `phoneResolveMu` становится `ctxlock.Lock` (`internal/ctxlock`), ожидание `Acquire(ctx)`.
+  - [x] `phoneResolveMu` становится `ctxlock.Lock` (`internal/ctxlock`), ожидание `Acquire(ctx)`.
 - Тест: `TestPhoneResolveWaitIsCancellable`: первый вызов блокируется в fake `ResolvePhone`, второй с отменённым контекстом выходит за 10 мс. До правки ждёт первого.
 
 ### W5 (P2). Смена окна фоновой загрузки не останавливает текущую загрузку
@@ -302,7 +302,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/background_sync.go:76–80` (`setConfig` не будит loop), `:236–238` (таймер конца окна создаётся один раз), `internal/daemon/settings.go:114–118`, `:159`; контракт `docs/contracts.md:14`, `docs/cli/overview.md:343` (применяется сразу).
 - Сценарий: загрузка с концом окна 20:00; в 11:00 конец меняют на 12:00; загрузка идёт до 20:00.
 - Исправление:
-  - [ ] `setConfig` пишет в канал `cfgChanged` (буфер 1); `runOnce` и ожидание следующего запуска слушают его и пересчитывают конец окна и следующий запуск.
+  - [x] `setConfig` пишет в канал `cfgChanged` (буфер 1); `runOnce` и ожидание следующего запуска слушают его и пересчитывают конец окна и следующий запуск.
 - Тест: `internal/daemon/background_sync_test.go` `TestWindowEndChangeStopsRunningLoad` на fake clock. До правки загрузка идёт после нового конца окна.
 
 ### W6 (P2). Ошибка учёта voice снимает суточный бюджет
@@ -310,8 +310,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_job.go:223–229` (ошибка `VoiceUsage` игнорируется), `:250–252` (ошибка `AddVoiceUsage` только в журнал).
 - Сценарий: временная ошибка SQLite; автоматическая очередь качает сверх `daily_files` и `daily_download_mb`.
 - Исправление:
-  - [ ] Ошибка `VoiceUsage` для неручной задачи ставит паузу `store` очереди (job возвращается без траты попытки, `voiceReleased`), повтор через `voiceIdleInterval`.
-  - [ ] Ошибка `AddVoiceUsage` повторяется 3 раза с паузой 1 с; если не записалось, автоматическая очередь встаёт на паузу до следующей успешной записи (расход держится в памяти worker и дописывается первым).
+  - [x] Ошибка `VoiceUsage` для неручной задачи ставит паузу `store` очереди (job возвращается без траты попытки, `voiceReleased`), повтор через `voiceIdleInterval`.
+  - [x] Ошибка `AddVoiceUsage` повторяется 3 раза с паузой 1 с; если не записалось, автоматическая очередь встаёт на паузу до следующей успешной записи (расход держится в памяти worker и дописывается первым).
 - Тест: `internal/daemon/voice_job_test.go` `TestUsageReadErrorPausesAutomaticQueue`. До правки задача скачивается.
 
 ### W7 (P2). Ручная voice-задача остаётся `queued` после `offline` при выключенной автоматике
@@ -319,8 +319,8 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_worker.go:324–336` (таймер только при `w.cfg.Enabled`), `:399–402` (возврат в очередь), `internal/daemon/voice_job.go:414–416`; соединение не будит worker: `internal/daemon/connection.go:52`.
 - Сценарий: автоматика выключена, `message transcribe` ставит задачу, перезапуск клиента даёт `offline`; задача ждёт без срока.
 - Исправление:
-  - [ ] `idle` ставит таймер и при выключенной автоматике, если в очереди есть ручная незавершённая задача (`store.HasQueuedVoice(ctx, manual)` или флаг worker).
-  - [ ] Окончание замены клиента и переход в `connected` вызывают `voice.poke()`.
+  - [x] `idle` ставит таймер и при выключенной автоматике, если в очереди есть ручная незавершённая задача (`store.HasQueuedVoice(ctx, manual)` или флаг worker).
+  - [x] Окончание замены клиента и переход в `connected` вызывают `voice.poke()`.
 - Тест: `TestManualJobResumesAfterOffline` на fake clock. До правки задача `queued` после восстановления.
 
 ### W8 (P2, подозрение). Конвертация без предела размера WAV
@@ -328,7 +328,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/voice_job.go:260–268` (без длительности проверка места пропускается), `internal/voice/exec/convert.go:43`.
 - Сценарий (не воспроизведён): маленький файл с долгим звуком пишет большой WAV до таймаута и заполняет диск.
 - Исправление:
-  - [ ] `Convert` передаёт `ffmpeg` предел `-fs <bytes>`: длительность из метаданных × `voiceBytesPerWavSecond` × 1,1, без длительности `max_video_minutes × 60 × voiceBytesPerWavSecond`; перед запуском проверка свободного места на этот предел.
+  - [x] `Convert` передаёт `ffmpeg` предел `-fs <bytes>`: длительность из метаданных × `voiceBytesPerWavSecond` × 1,1, без длительности `max_video_minutes × 60 × voiceBytesPerWavSecond`; перед запуском проверка свободного места на этот предел.
 - Тест: `internal/voice/exec/convert_test.go` проверяет аргументы (`-fs` есть); поведение на диске не тестируем.
 
 ## Поток S4. Запросы, индексы, миграции store.db
