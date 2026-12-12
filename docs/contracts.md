@@ -197,6 +197,8 @@ for one chat; the type rules still hold (a group, a supergroup or a channel, any
 else is `not_found`), a chat the access lists close is never selected, and a chat the
 database does not know is `not_found`. The access lists are checked before the initial request and after its success. A retry after `FLOOD_WAIT` does not repeat those checks.
 
+A successful read updates the chat description used by local search.
+
 A successful read sets `full_synced_at` and clears `full_error`. A failure records
 the reason in `full_error`: for a Telegram error its type (`CHANNEL_PRIVATE`), for
 another failure the error text. A failure does not touch `full_synced_at`: a chat

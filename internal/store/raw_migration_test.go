@@ -54,7 +54,7 @@ func TestRawMigrationFromEight(t *testing.T) {
 	for _, table := range tables {
 		query := "SELECT count(*) FROM " + table
 		if table == "meta" {
-			query += " WHERE key<>'transcript_backfill_version'"
+			query += " WHERE key NOT IN ('transcript_backfill_version','chat_search_text_version')"
 		}
 		if got := schemaCount(t, db.read, query); got != counts[table] {
 			t.Errorf("%s rows=%d, want %d", table, got, counts[table])

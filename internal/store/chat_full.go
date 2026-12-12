@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+
+	"tg-cli/internal/textnorm"
 )
 
 // fullSyncTypes are the chat types the full-data job covers: a channel and a
@@ -81,8 +84,13 @@ func (db *DB) SaveChatFull(ctx context.Context, chatID int64, full ChatFull) err
 	if len(full.Settings) > 0 {
 		settings = string(full.Settings)
 	}
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	path, value := oneRawKey(full.Raw)
-	result, err := db.write.ExecContext(ctx,
+	result, err := tx.ExecContext(ctx,
 		`UPDATE chats SET about=COALESCE(?,about), members=COALESCE(?,members), settings=COALESCE(?,settings),
 		        full_synced_at=COALESCE(?,full_synced_at), full_error=?,
                 raw=CASE WHEN ? IS NULL THEN raw ELSE json_set(CASE WHEN json_type(raw)='object' AND EXISTS (SELECT 1 FROM json_each(raw) WHERE instr(key,'.')>0 OR key GLOB 'update*') THEN raw ELSE '{}' END, ?, json(?)) END WHERE id=?`,
@@ -97,7 +105,71 @@ func (db *DB) SaveChatFull(ctx context.Context, chatID int64, full ChatFull) err
 	if affected == 0 {
 		return ErrNotFound
 	}
+	if err := refreshChatSearchText(ctx, tx, chatID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func chatSearchText(title string, username, about *string) string {
+	return textnorm.Normalize(strings.Join([]string{title, textValue(username), textValue(about)}, " "))
+}
+
+func refreshChatSearchText(ctx context.Context, tx *sql.Tx, id int64) error {
+	var title, old string
+	var username, about *string
+	if err := tx.QueryRowContext(ctx, `SELECT title,username,about,search_text FROM chats WHERE id=?`, id).Scan(&title, &username, &about, &old); err != nil {
+		return err
+	}
+	text := chatSearchText(title, username, about)
+	if text != old {
+		_, err := tx.ExecContext(ctx, `UPDATE chats SET search_text=? WHERE id=?`, text, id)
+		return err
+	}
 	return nil
+}
+
+func backfillChatSearchText(ctx context.Context, db *sql.DB) error {
+	var version string
+	err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='chat_search_text_version'`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if n, err := strconv.Atoi(version); err == nil && n >= 1 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM chats`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := refreshChatSearchText(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('chat_search_text_version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FullSyncProgress reports how much of the job the database already knows.

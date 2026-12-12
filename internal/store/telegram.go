@@ -308,7 +308,7 @@ func mergeChat(old, incoming Chat, exists bool, now int64) Chat {
 		c.FirstSeenAt = now
 	}
 	c.LastSeenAt = now
-	c.SearchText = textnorm.Normalize(strings.Join([]string{c.Title, textValue(c.Username), textValue(c.About)}, " "))
+	c.SearchText = chatSearchText(c.Title, c.Username, c.About)
 	return c
 }
 
