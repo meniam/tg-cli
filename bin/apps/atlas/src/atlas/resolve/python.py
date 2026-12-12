@@ -33,6 +33,8 @@ class PythonResolver(BaseResolver):
         context = ref.context
         if ref.kind == EdgeKind.IMPORTS:
             return self._py_import(context, ref.path)
+        if ref.kind == EdgeKind.ATTRIBUTE:
+            return self._py_attribute(context, ref)
         receiver = context.get("recv")
         if receiver is None:
             return self._py_binding(context, ref)
@@ -199,32 +201,59 @@ class PythonResolver(BaseResolver):
         ]
         return found[0] if found else None
 
+    def _py_attribute(self, context: Binding, ref: RefRow) -> Resolution:
+        """Атрибут объекта известного класса: метод-свойство, поле или константа.
+
+        WHY: ``self.x`` и ``obj.x`` встречаются на каждой строке, а полей, которых нет среди
+        узлов класса (присвоенных в ``__init__``, динамических), много. Ненайденное
+        обращение поэтому внешнее, а не нерешённое: оно не засоряет ``unresolved``.
+
+        Returns:
+            Решённая ссылка на член класса или внешняя, если класса или члена нет в графе.
+        """
+        type_binding = context.get("type")
+        if not isinstance(type_binding, dict):
+            return _EXTERNAL
+        return self._py_method(
+            type_binding,
+            ref.path,
+            ref.name,
+            "python.attribute",
+            kinds=("method", "property", "constant"),
+            missing=_EXTERNAL,
+        )
+
     def _py_method(
-        self, type_binding: Binding, path: str, method: str, via: str
+        self,
+        type_binding: Binding,
+        path: str,
+        method: str,
+        via: str,
+        *,
+        kinds: tuple[str, ...] = ("method",),
+        missing: Resolution = _UNRESOLVED,
     ) -> Resolution:
         """Найти метод в порядке C3 MRO; неполная иерархия остаётся нерешённой."""
         owner = self._py_node(type_binding, path, set())
         if owner is None:
             if "from" in type_binding:
-                return (
-                    _EXTERNAL if self._py_external(type_binding, path) else _UNRESOLVED
-                )
-            return _UNRESOLVED
+                return _EXTERNAL if self._py_external(type_binding, path) else missing
+            return missing
         direct = self._member(owner, method)
-        if direct is not None and direct.kind == "method":
+        if direct is not None and direct.kind in kinds:
             return Resolution(
                 RefStatus.RESOLVED, direct, Provenance.RESOLVED, 0.85, via
             )
         order = self._mro(owner, set())
         if order is None:
-            return _UNRESOLVED
+            return missing
         for parent in order[1:]:
             member = self._member(parent, method)
-            if member is not None and member.kind == "method":
+            if member is not None and member.kind in kinds:
                 return Resolution(
                     RefStatus.RESOLVED, member, Provenance.RESOLVED, 0.85, via
                 )
-        return _UNRESOLVED
+        return missing
 
     def _mro(self, owner: NodeRow, active: set[int]) -> list[NodeRow] | None:
         """Линеаризовать известную иерархию; цикл или неизвестный предок дают None."""

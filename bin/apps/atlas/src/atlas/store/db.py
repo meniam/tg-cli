@@ -21,7 +21,7 @@ from atlas.records import RefRow as RefRow
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
-SCHEMA_VERSION = "7"
+SCHEMA_VERSION = "11"
 _SCHEMA_SQL = (Path(__file__).parent / "schema.sql").read_text(encoding="utf-8")
 _BULK_INDEX_DDL = tuple(
     statement.strip() + ";"
@@ -274,6 +274,11 @@ class Store:
             self._db.execute(
                 "UPDATE files SET search_relations = ? WHERE id = ?",
                 (extract.chunks[0].search_relations, file_id),
+            )
+        if extract.fields:
+            self._db.execute(
+                "UPDATE files SET fields = ? WHERE id = ?",
+                (dumps(dict(extract.fields)), file_id),
             )
         for chunk in extract.chunks:
             cursor = self._db.execute(

@@ -17,7 +17,12 @@ if TYPE_CHECKING:
 
 MAX_CODE_LINES = 400
 MAX_INLINE_CANDIDATES = 5
+# Узлы, которые читают как атрибут объекта: у них нет вызовов, и ``incoming`` на первом шаге
+# показывает обращения ``attribute``.
+ATTRIBUTE_KINDS = ("method", "property", "constant")
 CALL_KINDS = ("calls", "instantiates", "renders", "routes_to", "requests")
+# Заметка связана с заметками ссылками; вызовов у неё нет, обход идёт только по ним.
+NOTE_KINDS = ("links",)
 _ROUTE_QUERY = re.compile(r"(?:([A-Z]+)\s+)?(/\S*)")
 _ROUTE_CARD_KEYS = (
     "framework",
@@ -49,6 +54,8 @@ def find(store: Store, query: str) -> list[NodeRow]:
 
     """
     query = query.strip()
+    if query.startswith("[[") and query.endswith("]]"):
+        query = query[2:-2].partition("|")[0].partition("#")[0].strip()
     node = store.node_by_key(query)
     if node is not None:
         return [node]
@@ -80,7 +87,13 @@ def find(store: Store, query: str) -> list[NodeRow]:
             and n.qualified_name[: len(n.qualified_name) - len(suffix)][-1:]
             in {"", "\\", "/", "."}
         ]
-    return [n for n in candidates if n.kind != "file"]
+    symbols = [n for n in candidates if n.kind != "file"]
+    # Имя заметки без пути: ``Планы`` или ``[[Планы]]`` находит ``docs/Планы.md``.
+    return symbols or [
+        n
+        for n in store.nodes_by_name(f"{qualified.removesuffix('.md')}.md")
+        if n.language == "markdown"
+    ]
 
 
 def _routes_by_url(store: Store, query: str) -> list[NodeRow]:
@@ -215,6 +228,8 @@ def node_card(
                     member.name, member.start_line
                 )
         card["members"] = by_kind
+    if node.kind in {"host", "group"}:
+        card.update(_inventory_card(store, node, limit=limit))
     for key, incoming in (("incoming", True), ("outgoing", False)):
         edges = _edges(store, node.id, incoming=incoming, limit=limit)
         if edges:
@@ -225,6 +240,59 @@ def node_card(
     if code:
         card["code"] = read_lines(root, node.path, node.start_line, node.end_line)
     return card
+
+
+def _inventory_card(store: Store, node: NodeRow, *, limit: int) -> dict[str, Any]:
+    """Группы выше хоста или группы и плеи, которые на них идут: «что заденет эту машину».
+
+    ``member_of`` — все объемлющие группы, ``plays`` — плеи с ``hosts:`` на сам узел или на
+    любую из этих групп. Исключение ``!группа`` ребра не даёт: оно записано в ``meta.exclude``
+    плея, и плей с исключением одной из групп узла в ответ не попадает.
+
+    Returns:
+        Поля карточки ``member_of`` и ``plays``; пустой словарь, если их нет.
+    """
+    groups = [
+        (int(row[0]), str(row[1]))
+        for row in store.execute(
+            """
+            WITH RECURSIVE up(id) AS (
+                SELECT ?
+                UNION
+                SELECT e.source FROM edges e JOIN up ON e.target = up.id
+                WHERE e.kind = 'contains'
+            )
+            SELECT n.id, n.qualified_name FROM up JOIN nodes n ON n.id = up.id
+            WHERE n.kind = 'group' AND n.id != ? ORDER BY n.qualified_name
+            """,
+            (node.id, node.id),
+        )
+    ]
+    ids = [node.id, *(group_id for group_id, _ in groups)]
+    marks = ", ".join("?" for _ in ids)
+    plays = store.execute(
+        f"SELECT DISTINCT e.source FROM edges e JOIN nodes p ON p.id = e.source "  # noqa: S608  # метки — литералы
+        f"WHERE e.target IN ({marks}) AND e.kind = 'references' AND p.kind = 'play' "
+        "ORDER BY p.path, p.start_line LIMIT ?",
+        (*ids, limit),
+    ).fetchall()
+    result: dict[str, Any] = {}
+    if groups:
+        result["member_of"] = [name for _, name in groups]
+    play_nodes = store.nodes_by_ids(int(row[0]) for row in plays)
+    own = {name for _, name in groups} | {node.name}
+    entries = [
+        {
+            "name": play.qualified_name,
+            "file": location(play.path, play.start_line, play.end_line),
+        }
+        for row in plays
+        if (play := play_nodes.get(int(row[0]))) is not None
+        and not own & set(play.meta.get("exclude", []))
+    ]
+    if entries:
+        result["plays"] = entries
+    return result
 
 
 def traverse(
@@ -238,12 +306,26 @@ def traverse(
     Returns:
         Символы на пути обхода в порядке обхода вширь.
     """
-    placeholders = ", ".join("?" for _ in CALL_KINDS)
+    # WHY: у переменной Ansible нет вызовов, её читают и переопределяют через `references`;
+    # без них `incoming` переменной был бы пуст. Дальше по цепочке идут только вызовы.
+    walk_kinds: tuple[str, ...] = CALL_KINDS
+    first_kinds: tuple[str, ...] = CALL_KINDS
+    if node.kind == "file" and node.language == "markdown":
+        walk_kinds = first_kinds = NOTE_KINDS
+    elif node.kind == "variable":
+        first_kinds = (*CALL_KINDS, "references")
+    elif node.kind in ATTRIBUTE_KINDS:
+        first_kinds = (*CALL_KINDS, "attribute")
     near, far = ("target", "source") if incoming else ("source", "target")
-    sql = (
-        f"SELECT {far}, kind, line, provenance, confidence FROM edges "  # noqa: S608  # имена колонок — литералы
-        f"WHERE {near} = ? AND kind IN ({placeholders}) ORDER BY {far}, line"
-    )
+
+    def edges_sql(kinds: tuple[str, ...]) -> str:
+        placeholders = ", ".join("?" for _ in kinds)
+        return (
+            f"SELECT {far}, kind, line, provenance, confidence FROM edges "  # noqa: S608  # имена колонок — литералы
+            f"WHERE {near} = ? AND kind IN ({placeholders}) ORDER BY {far}, line"
+        )
+
+    sql, first_sql = edges_sql(walk_kinds), edges_sql(first_kinds)
     result: list[dict[str, Any]] = []
     seen = {node.id}
     queue: deque[tuple[int, int]] = deque([(node.id, 0)])
@@ -254,7 +336,8 @@ def traverse(
         evidence: dict[int, list[Evidence]] = {}
         kinds: dict[int, str] = {}
         for other_id, kind, line, provenance, confidence in store.execute(
-            sql, (current, *CALL_KINDS)
+            first_sql if current == node.id else sql,
+            (current, *(first_kinds if current == node.id else walk_kinds)),
         ):
             if int(other_id) in seen:
                 continue
@@ -271,7 +354,7 @@ def traverse(
             entry = _linked(other, proofs)
             if level > 0:
                 entry["depth"] = level + 1
-            if kinds[other_id] != "calls":
+            if kinds[other_id] != walk_kinds[0]:
                 entry["edge"] = kinds[other_id]
             result.append(entry)
             queue.append((other_id, level + 1))
@@ -363,41 +446,158 @@ def status(store: Store) -> dict[str, Any]:
     }
 
 
+# Атрибуты PHP, по которым фреймворк сам вызывает класс: маршрут, консольная команда,
+# обработчик шины, слушатель события. Имя сверяется по последнему сегменту.
+ENTRY_ATTRIBUTES = (
+    "Route",
+    "AsController",
+    "AsCommand",
+    "AsMessageHandler",
+    "AsEventListener",
+    "ApiResource",
+)
+
+# Базы фреймворков и пакетов, чьих наследников вызывает сам фреймворк через контейнер:
+# формы, расширения Twig, подписчики событий, валидаторы, избиратели, правила phpstan.
+# Полное имя без учёта регистра; наследник через проектный класс тоже считается.
+ENTRY_BASES = frozenset(
+    name.lower()
+    for name in (
+        "Symfony\\Component\\Form\\AbstractType",
+        "Symfony\\Component\\Form\\FormTypeInterface",
+        "Symfony\\Component\\Form\\AbstractTypeExtension",
+        "Symfony\\Component\\Form\\FormTypeExtensionInterface",
+        "Twig\\Extension\\AbstractExtension",
+        "Twig\\Extension\\ExtensionInterface",
+        "Doctrine\\ORM\\Query\\AST\\Functions\\FunctionNode",
+        "Doctrine\\DBAL\\Types\\Type",
+        "Symfony\\Component\\EventDispatcher\\EventSubscriberInterface",
+        "Symfony\\Component\\Validator\\ConstraintValidator",
+        "Symfony\\Component\\Validator\\ConstraintValidatorInterface",
+        "Symfony\\Component\\Security\\Core\\Authorization\\Voter\\Voter",
+        "Symfony\\Component\\Security\\Core\\Authorization\\Voter\\VoterInterface",
+        "Symfony\\Component\\Security\\Core\\User\\UserProviderInterface",
+        "Symfony\\Component\\Security\\Http\\Authenticator\\AbstractAuthenticator",
+        "Symfony\\Component\\Security\\Http\\Authenticator\\AuthenticatorInterface",
+        "Symfony\\Component\\Security\\Http\\EntryPoint\\AuthenticationEntryPointInterface",
+        "Symfony\\Component\\Serializer\\Normalizer\\NormalizerInterface",
+        "Symfony\\Component\\Console\\Command\\Command",
+        "Symfony\\Component\\Messenger\\Middleware\\MiddlewareInterface",
+        "ApiPlatform\\State\\ProviderInterface",
+        "ApiPlatform\\State\\ProcessorInterface",
+        "ApiPlatform\\OpenApi\\Factory\\OpenApiFactoryInterface",
+        "Monolog\\Handler\\AbstractProcessingHandler",
+        "PHPStan\\Rules\\Rule",
+    )
+)
+
+
+def _entry_files_by_base(store: Store) -> list[int]:
+    """Файлы PHP-классов, которые наследуют базу из ``ENTRY_BASES`` прямо или через проект."""
+    parents: dict[str, list[str]] = {}
+    owners: dict[str, list[int]] = {}
+    for file_id, name, meta in store.execute(
+        "SELECT file_id, qualified_name, meta FROM nodes WHERE language = 'php' "
+        "AND kind = 'class' AND (meta LIKE '%\"extends\"%' OR meta LIKE '%\"implements\"%')"
+    ):
+        data = json.loads(meta) if meta else {}
+        bases: list[str] = []
+        for key in ("extends", "implements"):
+            value = data.get(key) or []
+            bases += [value] if isinstance(value, str) else [str(v) for v in value]
+        key_name = str(name).lower()
+        parents[key_name] = [base.lower().lstrip("\\") for base in bases]
+        owners.setdefault(key_name, []).append(int(file_id))
+    memo: dict[str, bool] = {}
+
+    def is_entry(name: str, trail: frozenset[str]) -> bool:
+        if name in memo:
+            return memo[name]
+        found = False
+        for base in parents.get(name, ()):
+            if base in ENTRY_BASES or (
+                base not in trail and is_entry(base, trail | {name})
+            ):
+                found = True
+                break
+        if not trail:
+            memo[name] = found
+        return found
+
+    return sorted(
+        {
+            fid
+            for name, ids in owners.items()
+            if is_entry(name, frozenset())
+            for fid in ids
+        }
+    )
+
+
 def coverage(store: Store) -> dict[str, dict[str, Any]]:
     """Покрытие графа по языкам: доля файлов с символами, от которых зависит другой файл.
 
     Файл покрыт, если хотя бы одно доказанное ребро из другого файла ведёт в его символ:
-    его вызывают, создают, наследуют или импортируют. Непокрытый файл — либо точка входа
-    (контроллер, команда), либо место, где граф потерял связи. Число неразрешённых ссылок
-    показывает размер дыр, а эта доля — насколько граф полон в целом. Догадки не
-    засчитываются, тесты и документы не считаются.
+    его вызывают, создают, наследуют или импортируют. Непокрытый файл — либо точка входа,
+    либо место, где граф потерял связи. Точку входа вызывает фреймворк, и ребра к ней в коде
+    нет, поэтому такие файлы считаются отдельно (``entry_points``) и в знаменатель доли
+    (``share``) не входят: доля показывает полноту графа, а не число контроллеров.
+
+    Точка входа — файл, символ которого: цель маршрута (ребро от узла-маршрута) или
+    помечен атрибутом из ``ENTRY_ATTRIBUTES`` или класс наследует базу из ``ENTRY_BASES``
+    (прямо или через проектный класс): подписчик, форма, расширение Twig. Догадки не засчитываются, тесты и документы
+    не считаются.
 
     Returns:
-        По языку: число файлов с символами, число покрытых и их доля.
+        По языку: число файлов с символами без точек входа, число покрытых и их доля; если
+        у языка есть точки входа, то и их число с числом покрытых.
     """
+    patterns = [f'%\\\\{name}"%' for name in ENTRY_ATTRIBUTES]
+    patterns += [f'%"{name}"%' for name in ENTRY_ATTRIBUTES]
+    marks = " OR ".join("attributes LIKE ?" for _ in patterns)
     rows = store.execute(
-        """
-        SELECT f.language, count(*), sum(EXISTS (
-            SELECT 1 FROM nodes t
-            JOIN edges e ON e.target = t.id
-            JOIN nodes s ON s.id = e.source
-            WHERE t.file_id = f.id AND s.file_id != f.id
-              AND e.kind != 'contains' AND e.provenance != 'heuristic'
-        ))
-        FROM files f
-        WHERE f.scope = 'source' AND f.language != 'markdown' AND NOT f.generated
-          AND EXISTS (SELECT 1 FROM nodes n WHERE n.file_id = f.id AND n.kind != 'file')
-        GROUP BY f.language ORDER BY f.language
-        """
+        f"""
+        WITH entry(file_id) AS (
+            SELECT file_id FROM nodes WHERE attributes IS NOT NULL AND ({marks})
+            UNION
+            SELECT value FROM json_each(?)
+            UNION
+            SELECT t.file_id FROM edges e
+            JOIN nodes s ON s.id = e.source AND s.kind = 'route'
+            JOIN nodes t ON t.id = e.target
+        ), cov AS (
+            SELECT f.language AS language,
+                   f.id IN (SELECT file_id FROM entry) AS is_entry,
+                   EXISTS (
+                       SELECT 1 FROM nodes t
+                       JOIN edges e ON e.target = t.id
+                       JOIN nodes s ON s.id = e.source
+                       WHERE t.file_id = f.id AND s.file_id != f.id
+                         AND e.kind != 'contains' AND e.provenance != 'heuristic'
+                   ) AS is_covered
+            FROM files f
+            WHERE f.scope = 'source' AND f.language != 'markdown' AND NOT f.generated
+              AND EXISTS (SELECT 1 FROM nodes n WHERE n.file_id = f.id AND n.kind != 'file')
+        )
+        SELECT language,
+               sum(NOT is_entry), sum(NOT is_entry AND is_covered),
+               sum(is_entry), sum(is_entry AND is_covered)
+        FROM cov GROUP BY language ORDER BY language
+        """,  # noqa: S608  # marks — одни "attributes LIKE ?", значения идут параметрами
+        [*patterns, json.dumps(_entry_files_by_base(store))],
     ).fetchall()
-    return {
-        str(language): {
-            "files": int(files),
-            "covered": int(covered),
-            "share": round(int(covered) / int(files), 3),
-        }
-        for language, files, covered in rows
-    }
+    result: dict[str, dict[str, Any]] = {}
+    for language, files, covered, entries, entries_covered in rows:
+        item: dict[str, Any] = {"files": int(files), "covered": int(covered or 0)}
+        if files:
+            item["share"] = round(int(covered or 0) / int(files), 3)
+        if entries:
+            item["entry_points"] = {
+                "files": int(entries),
+                "covered": int(entries_covered or 0),
+            }
+        result[str(language)] = item
+    return result
 
 
 def affected(

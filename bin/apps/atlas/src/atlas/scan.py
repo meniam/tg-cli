@@ -60,8 +60,12 @@ _EXTENSIONS: dict[str, Language] = {
     ".py": Language.PYTHON,
     ".pyi": Language.PYTHON,
     ".go": Language.GO,
+    ".yml": Language.ANSIBLE,
+    ".yaml": Language.ANSIBLE,
+    ".j2": Language.ANSIBLE,
     ".md": Language.MARKDOWN,
 }
+_ROLE_ASSET = re.compile(r"(?:^|/)roles/[^/]+/(?:templates|files)/")
 _CODEBASE_MARKERS = ("composer.json", "package.json", "pyproject.toml", "go.mod")
 _TEST_FILE = re.compile(
     r"\.(test|spec)\.[cm]?[jt]sx?$|Test\.php$|(?:^|/)(?:test_[^/]*|[^/]*_test|conftest)\.py$|_test\.go$"
@@ -113,6 +117,7 @@ class Classifier:
         self._code = PathMatcher(config.code)
         self._docs = PathMatcher(config.docs)
         self._exclude = PathMatcher(config.exclude)
+        self._ansible = PathMatcher(config.ansible_roots)
         self._scopes = {
             name: PathMatcher(patterns) for name, patterns in config.scopes.items()
         }
@@ -121,6 +126,7 @@ class Classifier:
         self.pathspecs = [
             *config.code,
             *config.docs,
+            *config.ansible_roots,
             *(p for ps in config.scopes.values() for p in ps),
         ]
 
@@ -130,6 +136,10 @@ class Classifier:
         language = (
             _EXTENSIONS.get(path[dot:].lower()) if dot > path.rfind("/") else None
         )
+        if language is None and _ROLE_ASSET.search(path):
+            # WHY: шаблоны и файлы ролей бывают любого расширения (`.conf`, `.asc`, `.toml`);
+            # без узла файла ребро `renders` от задачи некуда вести.
+            language = Language.ANSIBLE
         if language is None or _builtin_excluded(path) or self._exclude.matches(path):
             return None
         scope = next(
@@ -138,6 +148,11 @@ class Classifier:
         )
         if language is Language.MARKDOWN:
             if scope is None and not self._docs.matches(path):
+                return None
+        elif language is Language.ANSIBLE:
+            # WHY: YAML бывает конфигом чего угодно; Ansible-файлом он считается только
+            # внутри каталогов из `ansible.roots`, иначе в граф попал бы весь YAML проекта.
+            if not self._ansible.matches(path):
                 return None
         elif scope is None and not self._code.matches(path):
             return None

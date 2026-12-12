@@ -7,9 +7,11 @@ from atlas.resolve.common import _UNRESOLVED, Resolution
 
 if TYPE_CHECKING:
     from atlas.records import RefRow
+    from atlas.resolve.ansible import AnsibleResolver
     from atlas.resolve.ecmascript import EcmaResolver
     from atlas.resolve.go import GoResolver
     from atlas.resolve.index import NodeIndex
+    from atlas.resolve.markdown import MarkdownResolver
     from atlas.resolve.php import PhpResolver
     from atlas.resolve.python import PythonResolver
 
@@ -24,12 +26,16 @@ class Resolver:
         ecma: EcmaResolver,
         python: PythonResolver,
         go: GoResolver,
+        ansible: AnsibleResolver,
+        markdown: MarkdownResolver,
     ) -> None:
         self.index = index
         self._php = php
         self._ecma = ecma
         self._python = python
         self._go = go
+        self._ansible = ansible
+        self._markdown = markdown
 
     def resolve(self, ref: RefRow, language: str) -> Resolution:
         """Разрешить ссылку и запомнить прочитанные ключи снимка."""
@@ -39,6 +45,10 @@ class Resolver:
         if language == Language.PYTHON:
             self.index.track("modules:python")
             return self._python.resolve(ref)
+        if language == Language.ANSIBLE:
+            return self._ansible.resolve(ref)
+        if language == Language.MARKDOWN:
+            return self._markdown.resolve(ref)
         if language == Language.GO:
             self.index.track("modules:go")
             return self._go.resolve(ref)

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,14 +22,36 @@ CONFIG_ENV = "ATLAS_CONFIG"
 SUPPORTED_VERSION = 1
 
 _TOP_KEYS = frozenset(
-    {"$schema", "version", "root", "index", "paths", "symfony", "bridges", "search"}
+    {
+        "$schema",
+        "version",
+        "root",
+        "index",
+        "paths",
+        "symfony",
+        "ansible",
+        "bridges",
+        "search",
+    }
 )
 _PATHS_KEYS = frozenset({"code", "docs", "exclude", "scopes"})
 _SYMFONY_KEYS = frozenset({"apps"})
+_ANSIBLE_KEYS = frozenset({"roots"})
 _BRIDGES_KEYS = frozenset({"http", "http_wrappers"})
 _HTTP_BRIDGE_KEYS = frozenset({"from_codebase", "path_prefix", "to_app", "rewrite"})
 _REWRITE_KEYS = frozenset({"from", "to"})
-_SEARCH_KEYS = frozenset({"synonyms"})
+_SEARCH_KEYS = frozenset(
+    {
+        "synonyms",
+        "default_scopes",
+        "scope_bonus",
+        "synonym_weight",
+        "stop_words",
+        "identity_fields",
+    }
+)
+_BUILTIN_SCOPES = frozenset({"source", "test", "documentation", "agent"})
+_GLOB_CHARS = frozenset("*?[")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,9 +80,15 @@ class Config:
     exclude: tuple[str, ...]
     scopes: Mapping[str, tuple[str, ...]]
     symfony_apps: tuple[str, ...] | None
+    ansible_roots: tuple[str, ...]
     http_bridges: tuple[HttpBridge, ...]
     http_wrappers: tuple[str, ...]
     synonyms: Mapping[str, tuple[str, ...]]
+    default_scopes: tuple[str, ...]
+    scope_bonus: Mapping[str, int]
+    synonym_weight: float
+    stop_words: frozenset[str]
+    identity_fields: tuple[tuple[str, ...], ...]
     paths_hash: str
 
     @property
@@ -157,8 +186,6 @@ def load(config_path: Path) -> Config:
     _check_keys(paths, _PATHS_KEYS, "paths")
     code = _patterns(paths.get("code", []), "paths.code")
     docs = _patterns(paths.get("docs", []), "paths.docs")
-    if not code and not docs:
-        raise AtlasError("paths: at least one path in code or docs is required")
     exclude = _patterns(paths.get("exclude", []), "paths.exclude")
     scopes_raw = _object(paths.get("scopes", {}), "paths.scopes")
     scopes = {
@@ -172,6 +199,14 @@ def load(config_path: Path) -> Config:
         _check_keys(symfony, _SYMFONY_KEYS, "symfony")
         if "apps" in symfony:
             symfony_apps = _strings(symfony["apps"], "symfony.apps")
+
+    ansible = _object(obj.get("ansible", {}), "ansible")
+    _check_keys(ansible, _ANSIBLE_KEYS, "ansible")
+    ansible_roots = _patterns(ansible.get("roots", []), "ansible.roots")
+    if not code and not docs and not ansible_roots:
+        raise AtlasError(
+            "paths: at least one path in code, docs or ansible.roots is required"
+        )
 
     bridges = _object(obj.get("bridges", {}), "bridges")
     _check_keys(bridges, _BRIDGES_KEYS, "bridges")
@@ -188,10 +223,28 @@ def load(config_path: Path) -> Config:
         term.lower(): _variants(variants, f"search.synonyms.{term}")
         for term, variants in synonyms_raw.items()
     }
+    default_scopes = _default_scopes(
+        _strings(search.get("default_scopes", []), "search.default_scopes"), scopes
+    )
+
+    scope_bonus = _scope_bonus(
+        _object(search.get("scope_bonus", {}), "search.scope_bonus"), scopes
+    )
+    synonym_weight = _synonym_weight(search.get("synonym_weight", 1.0))
+    stop_words = frozenset(
+        word.lower()
+        for word in _strings(search.get("stop_words", []), "search.stop_words")
+    )
+
+    identity_fields = _identity_fields(search.get("identity_fields", []))
 
     paths_hash = hashlib.sha256(
         json.dumps(
-            {"paths": paths, "root": str(root.resolve())},
+            {
+                "paths": paths,
+                "ansible": list(ansible_roots),
+                "root": str(root.resolve()),
+            },
             sort_keys=True,
             ensure_ascii=False,
         ).encode()
@@ -205,11 +258,111 @@ def load(config_path: Path) -> Config:
         exclude=exclude,
         scopes=scopes,
         symfony_apps=symfony_apps,
+        ansible_roots=ansible_roots,
         http_bridges=http_bridges,
         http_wrappers=http_wrappers,
         synonyms=synonyms,
+        default_scopes=default_scopes,
+        scope_bonus=scope_bonus,
+        synonym_weight=synonym_weight,
+        stop_words=stop_words,
+        identity_fields=identity_fields,
         paths_hash=paths_hash,
     )
+
+
+def _default_scopes(
+    entries: tuple[str, ...], scopes: Mapping[str, tuple[str, ...]]
+) -> tuple[str, ...]:
+    """Свои области, которые входят в поиск без ``--scope``: имена и маски имён.
+
+    Встроенные области в поиске всегда, поэтому их имена в списке допустимы и ничего не
+    меняют. Имя без маски, которого нет среди ``paths.scopes``, — опечатка и ошибка;
+    маска без совпадений — нормально: ``script-*`` не обязана находить скрипты сегодня.
+
+    Returns:
+        Имена своих областей без повторов, в порядке объявления записей списка.
+
+    Raises:
+        AtlasError: Имя без маски не объявлено в ``paths.scopes`` и не встроенное.
+    """
+    chosen: dict[str, None] = {}
+    for index, entry in enumerate(entries):
+        if _GLOB_CHARS & set(entry):
+            chosen.update(dict.fromkeys(n for n in scopes if fnmatchcase(n, entry)))
+        elif entry in scopes:
+            chosen[entry] = None
+        elif entry not in _BUILTIN_SCOPES:
+            raise AtlasError(
+                f"search.default_scopes[{index}]: unknown scope {entry}; "
+                f"declared in paths.scopes: {sorted(scopes)}"
+            )
+    return tuple(chosen)
+
+
+def _scope_bonus(
+    raw: Mapping[str, Any], scopes: Mapping[str, tuple[str, ...]]
+) -> dict[str, int]:
+    """Бонус области к очкам записи: имя или маска имени -> целое число.
+
+    Маска раскрывается по встроенным и объявленным областям; записи применяются по порядку,
+    поэтому более частное имя после маски её перекрывает. Имя без маски, которого нет ни
+    среди встроенных, ни в ``paths.scopes``, — опечатка и ошибка.
+
+    Returns:
+        Бонус по имени области; встроенные значения по умолчанию здесь не заполняются.
+
+    Raises:
+        AtlasError: Значение не целое или имя без маски неизвестно.
+    """
+    known = [*sorted(_BUILTIN_SCOPES), *scopes]
+    bonus: dict[str, int] = {}
+    for name, value in raw.items():
+        where = f"search.scope_bonus.{name}"
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AtlasError(f"{where}: integer expected")
+        if _GLOB_CHARS & set(name):
+            bonus.update({n: value for n in known if fnmatchcase(n, name)})
+        elif name in known:
+            bonus[name] = value
+        else:
+            raise AtlasError(
+                f"{where}: unknown scope; built-in or declared in paths.scopes: {known}"
+            )
+    return bonus
+
+
+def _identity_fields(value: object) -> tuple[tuple[str, ...], ...]:
+    """Поля шапки, по которым опознаётся карточка: имя или группа имён.
+
+    ``["ip", ["hypervisor", "vmid"]]``: карточка с ``ip``, названным в запросе, или с
+    названными ``hypervisor`` и ``vmid`` вместе.
+
+    Returns:
+        Группы полей; одиночное имя — группа из одного поля.
+
+    Raises:
+        AtlasError: Элемент не строка и не непустой массив строк.
+    """
+    groups: list[tuple[str, ...]] = []
+    for index, item in enumerate(_list(value, "search.identity_fields")):
+        where = f"search.identity_fields[{index}]"
+        names = (
+            _strings(item, where) if isinstance(item, list) else (_string(item, where),)
+        )
+        if not names:
+            raise AtlasError(f"{where}: at least one field name expected")
+        groups.append(names)
+    return tuple(groups)
+
+
+def _synonym_weight(value: object) -> float:
+    """Вес варианта из ``search.synonyms`` относительно слова запроса: число от 0 до 1."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise AtlasError("search.synonym_weight: number from 0 to 1 expected")
+    if not 0 <= value <= 1:
+        raise AtlasError("search.synonym_weight: number from 0 to 1 expected")
+    return float(value)
 
 
 def _index_dir(config_dir: Path, value: str) -> Path:

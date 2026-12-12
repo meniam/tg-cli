@@ -5,22 +5,22 @@
 имена, типы, импорты и промежуточные реэкспорты. Запись идёт одной транзакцией под блокировкой.
 """
 
-import fcntl
 import hashlib
 import json
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from atlas.frameworks import layer
 from atlas.generated import is_generated
 from atlas.model import FileExtract, Language, Node, NodeKind, RefStatus, node_id
-from atlas.parse import chunks, ecmascript, go, php, python
+from atlas.parse import ansible, chunks, ecmascript, go, php, python
 from atlas.progress import Progress
 from atlas.records import NodeRow
 from atlas.resolve import go_implements, implementations
@@ -67,6 +67,37 @@ class SyncReport:
     check: str = ""
 
 
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(handle: IO[str]) -> bool:
+        """Неблокирующая блокировка первого байта файла; ``False``, если байт занят."""
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(handle: IO[str]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(handle: IO[str]) -> bool:
+        """Неблокирующая ``flock``; ``False``, если файл занят."""
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _unlock(handle: IO[str]) -> None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 @contextmanager
 def write_lock(config: Config, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[bool]:
     """Блокировка записи; ``False``, если её держит другой процесс дольше ``timeout``."""
@@ -74,20 +105,15 @@ def write_lock(config: Config, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterato
     _ensure_gitignore(config)
     with config.lock_path.open("a+") as handle:
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    yield False
-                    return
-                time.sleep(0.05)
-                continue
-            try:
-                yield True
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            return
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.05)
+        try:
+            yield True
+        finally:
+            _unlock(handle)
 
 
 @dataclass(frozen=True, slots=True)
@@ -691,6 +717,8 @@ def parse_source(path: str, source: bytes, language: Language) -> FileExtract:
                 extract = python.extract(path, source)
             case Language.GO:
                 extract = go.extract(path, source)
+            case Language.ANSIBLE:
+                extract = ansible.extract(path, source)
     except (ValueError, RecursionError, UnicodeError) as error:
         extract = _file_only(path, language, source)
         return replace(extract, errors=(f"parse error: {error}",), generated=generated)

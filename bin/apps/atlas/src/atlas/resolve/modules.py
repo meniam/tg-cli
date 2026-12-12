@@ -22,6 +22,15 @@ _JS_TO_TS = {
     ".mjs": (".mts",),
     ".cjs": (".cts",),
 }
+# Ресурсы, которые импортирует сборщик (Vite, webpack): это не код, в индексе файла для них нет.
+_ASSET_EXTENSIONS = frozenset(
+    (
+        ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp",
+        ".css", ".scss", ".sass", ".less",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".mp3", ".mp4", ".webm", ".ogg", ".wav",
+    )
+)  # fmt: skip
 _CONFIG_NAMES = ("tsconfig.json", "jsconfig.json")
 _LINE_COMMENT = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
@@ -46,7 +55,15 @@ class ModuleResolver:
         self.resolve = cache(self._resolve_uncached)
 
     def _resolve_uncached(self, specifier: str, from_path: str) -> str | None:
-        """Путь файла, ``EXTERNAL`` для пакета или ``None``, если файл не найден."""
+        """Путь файла, ``EXTERNAL`` для пакета или ресурса, ``None``, если файл не найден."""
+        found = self._locate(specifier, from_path)
+        if found is None and _is_asset(specifier):
+            # WHY: ресурс (svg, css, шрифт) не код и в индекс не попадает; «не найден» тут
+            # не дыра графа, поэтому статус external, а не unresolved.
+            return EXTERNAL
+        return found
+
+    def _locate(self, specifier: str, from_path: str) -> str | None:
         if specifier.startswith((".", "/")):
             base = posixpath.normpath(
                 posixpath.join(posixpath.dirname(from_path), specifier)
@@ -142,6 +159,13 @@ class ModuleResolver:
                 if base_url is None:
                     base_url = directory
         return _TsConfig(directory=directory, base_url=base_url, paths=paths)
+
+
+def _is_asset(specifier: str) -> bool:
+    """Спецификатор указывает на ресурс: расширение из списка, суффикс ``?query`` не считается."""
+    return (
+        PurePosixPath(specifier.partition("?")[0]).suffix.lower() in _ASSET_EXTENSIONS
+    )
 
 
 def _match(pattern: str, specifier: str) -> str | None:

@@ -16,13 +16,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import atlas
-from atlas import explore, query, search, status_parts
+from atlas import check, evals, explore, query, search, status_parts
 from atlas.config import CONFIG_NAME, Config, discover, load, schema_text
 from atlas.errors import AtlasError, ExitCode
+from atlas.resolve.ansible import AnsibleResolver
 from atlas.resolve.ecmascript import EcmaResolver
 from atlas.resolve.go import GoResolver
 from atlas.resolve.go_modules import GoModules
 from atlas.resolve.index import NodeIndex
+from atlas.resolve.markdown import MarkdownResolver
 from atlas.resolve.modules import ModuleResolver
 from atlas.resolve.php import PhpResolver
 from atlas.resolve.python import PythonResolver
@@ -48,6 +50,8 @@ _INDEX_COMMANDS = frozenset(
         "outgoing",
         "affected",
         "unresolved",
+        "check",
+        "eval",
     }
 )
 
@@ -62,6 +66,32 @@ _PATH_OUTPUT = frozenset({"query", "affected"})
 # Поля ответа в справке команды: агент читает ответ по этим именам. Подробно и с
 # обоснованием каждого поля — docs/command/<команда>.md.
 _ANSWERS: dict[str, str] = {
+    "eval": """\
+Answer (JSON):
+  eval           the whole report:
+    file         the questions file
+    total        how many questions
+    passed       how many passed: an expected file within the first k, no
+                 forbidden file there; a negative question (empty expect)
+                 passes on an empty answer
+    mrr          mean 1/rank over questions with expected files
+    by_kind      passed and total per question kind
+    failed       questions that did not pass: id, kind, rank (null: not in
+                 the first 30), k, forbidden, top
+    questions    every question instead of failed, with --all""",
+    "check": """\
+Answer (JSON):
+  check          the whole report:
+    ok           true when nothing was found
+    synonyms     problems of search.synonyms:
+      unreachable_keys  keys no query word can match: two words, capitals or a
+                        stop word; why names the reason
+      dead_variants     variants found in no indexed record: key and variant
+    scopes       problems of paths.scopes:
+      empty      scopes no file belongs to
+    stop_words   problems of search.stop_words:
+      redundant  words already in the built-in list
+Empty groups are omitted.""",
     "explore": """\
 Answer (JSON):
   missing_names    code names from the query found nowhere in the project
@@ -116,7 +146,7 @@ Answer (JSON):
     incoming       who refers to the symbol, by link kind
     outgoing       what the symbol refers to, by link kind: calls,
                    instantiates, references, extends, implements, uses_trait,
-                   renders, imports, routes_to, requests
+                   renders, imports, routes_to, requests; links for a note
       kind, name, file
                    the symbol at the other end
       at           lines where the link is written: in the caller's file for
@@ -130,10 +160,11 @@ Empty fields and defaults are omitted.""",
     "incoming": """\
 Answer (JSON):
   symbol           the symbol the walk starts from: name, file
-  incoming         callers, breadth first:
+  incoming         callers, breadth first; for a Markdown note, the notes that
+                   link to it (backlinks) at any depth:
     kind, name, file
                    the caller
-    at             call lines in the caller's file
+    at             call lines in the caller's file; link lines for a note
     depth          walk level when more than 1
     edge           link kind when not calls: instantiates, renders, routes_to,
                    requests
@@ -142,10 +173,11 @@ Empty fields and defaults are omitted.""",
     "outgoing": """\
 Answer (JSON):
   symbol           the symbol the walk starts from: name, file
-  outgoing         callees, breadth first:
+  outgoing         callees, breadth first; for a Markdown note, the notes and
+                   files it links to:
     kind, name, file
                    the callee
-    at             call lines in the calling symbol's file
+    at             call lines in the calling symbol's file; link lines for a note
     depth          walk level when more than 1
     edge           link kind when not calls: instantiates, renders, routes_to,
                    requests
@@ -209,6 +241,10 @@ Answer (JSON):
     scope          file scope when not source: test, documentation, agent or a
                    custom one
     generated      true for a generated file; it ranks below hand-written code
+    explain        only with --explain: phrase (points per field for the whole
+                   phrase), words (per query word: via word or synonym, its
+                   weight, points per field), bonus (file_name_is_query,
+                   title_ends_with_query, identifier, scope)
 Empty fields and defaults are omitted.""",
 }
 
@@ -236,7 +272,7 @@ def _answer_help(text: str) -> str:
 
 # Команды, которым нужен вход: символ, текст, файлы или каталог.
 _NEEDS_INPUT = frozenset(
-    {"explore", "query", "node", "incoming", "outgoing", "affected", "init"}
+    {"explore", "query", "node", "incoming", "outgoing", "affected", "init", "eval"}
 )
 
 # WHY: всё, что видит агент (справка, ошибки, прогресс), — на английском: агенты читают его
@@ -254,6 +290,8 @@ _COMMANDS: dict[str, tuple[str, str]] = {
         '  atlas query "supplier list" --scope documentation\n'
         "  atlas query ListSuppliersHandler --kind method --limit 20\n"
         "  atlas query AclDomain -o path            # file paths only, like rg -l\n"
+        '  atlas query "server-info" --explain      # why each record ranks where it does\n'
+        '  atlas query "host card" --where "checked<2026-10-01" -o path   # stale cards\n'
         '  atlas query "invoice migration" --scope migration',
     ),
     "node": (
@@ -287,6 +325,15 @@ _COMMANDS: dict[str, tuple[str, str]] = {
         "  atlas status file help        # what the fields mean\n"
         "  atlas status --no-sync -o pretty",
     ),
+    "check": (
+        "find what .atlas.json does not do: dead synonyms, empty scopes, useless stop words",
+        "atlas check\n  atlas check -o pretty",
+    ),
+    "eval": (
+        "run a file of control questions against the index: pass rate and MRR",
+        "atlas eval .agents/skills/scout/evals/questions.json\n"
+        "  atlas eval questions.toml --only host --all",
+    ),
     "sync": (
         "sync the index with disk (rarely needed: every command does it itself)",
         "atlas sync\n  atlas sync --full",
@@ -302,7 +349,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "help": ("this help or help for a command", "atlas help node"),
 }
 
-_OVERVIEW = """Atlas: a project map for AI agents, a code graph for TS, JS, PHP, Python and Go plus a docs index.
+_OVERVIEW = """Atlas: a project map for AI agents, a code graph for TS, JS, PHP, Python and Go, an Ansible graph plus a docs index.
 
 Usage: atlas <command> [arguments] [options]
 
@@ -611,7 +658,23 @@ def _build() -> tuple[_Parser, dict[str, _Parser]]:
         default=[],
         metavar="SCOPE",
         help="scope: source, test, documentation, agent or a custom one from .atlas.json; "
-        "repeatable (default: all built-in)",
+        "repeatable (default: all built-in plus search.default_scopes)",
+    )
+
+    query_parser.add_argument(
+        "-w",
+        "--where",
+        action="append",
+        default=[],
+        metavar="FIELD<OP>VALUE",
+        help="keep documents whose YAML header field matches, e.g. checked<2026-10-01; "
+        "operators < <= > >= = != and ~ (word in a list: tags~plan); "
+        "repeatable (all must hold)",
+    )
+    query_parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="add the score breakdown to every record: phrase, words by field, bonuses",
     )
 
     status = add("status")
@@ -642,7 +705,10 @@ def _build() -> tuple[_Parser, dict[str, _Parser]]:
 
     for name in ("incoming", "outgoing"):
         walk = add(name)
-        walk.add_argument("symbol", help="symbol: full name, Class::method, path:line")
+        walk.add_argument(
+            "symbol",
+            help="symbol: full name, Class::method, path:line; a note: path or [[Name]]",
+        )
         walk.add_argument(
             "-d", "--depth", type=int, default=1, metavar="N", help="walk depth (1)"
         )
@@ -699,6 +765,19 @@ def _build() -> tuple[_Parser, dict[str, _Parser]]:
         help="how many references to return (50)",
     )
 
+    add("check")
+    evaluate = add("eval")
+    evaluate.add_argument(
+        "file",
+        metavar="FILE",
+        help="questions: JSON {questions: [...]} or TOML [[query]]",
+    )
+    evaluate.add_argument(
+        "--only", metavar="TEXT", help="only questions whose id or kind contains TEXT"
+    )
+    evaluate.add_argument(
+        "--all", action="store_true", help="every question, not only the failed ones"
+    )
     add("schema")
 
     init = add("init")
@@ -777,6 +856,11 @@ def _command(
             )
         case "query":
             paths_only = getattr(options, "output", "json") == "path"
+            if options.explain and paths_only:
+                raise AtlasError(
+                    "--explain needs the JSON answer, not -o path",
+                    usage="atlas query TEXT --explain",
+                )
             default_limit = 50 if paths_only else 10
             return search.search(
                 store,
@@ -787,6 +871,13 @@ def _command(
                 scopes=options.scope,
                 files_only=paths_only,
                 custom_scopes=list(config.scopes),
+                default_scopes=config.default_scopes,
+                scope_bonus=config.scope_bonus,
+                synonym_weight=config.synonym_weight,
+                explain=options.explain,
+                stop_words=config.stop_words,
+                where=options.where,
+                identity_fields=config.identity_fields,
             )
         case "status":
             return query.status(store)
@@ -827,6 +918,10 @@ def _command(
                 "symbol": {"name": symbol["name"], "file": symbol["file"]},
                 options.command: traversed,
             }
+        case "check":
+            return {"check": check.check(config, store)}
+        case "eval":
+            return {"eval": _evaluate(options, config, store)}
         case "unresolved":
             statuses = options.status or ["unresolved", "ambiguous"]
             return query.unresolved(
@@ -834,6 +929,41 @@ def _command(
             )
         case _:
             raise AtlasError(f"Unknown command: {options.command}")
+
+
+def _evaluate(
+    options: argparse.Namespace, config: Config, store: Store
+) -> dict[str, Any]:
+    """Прогнать контрольные вопросы тем же ``query``, что вызвал бы агент."""
+    questions = evals.load(Path(options.file))
+    if options.only:
+        questions = [
+            q for q in questions if options.only in q.id or options.only in q.kind
+        ]
+    lost = evals.missing(questions, lambda prefix: (config.root / prefix).exists())
+    if lost:
+        raise AtlasError(
+            "Expected paths missing on disk: a typo in the questions, not a search miss",
+            missing=lost[:20],
+        )
+    parser = _parser()
+    outcomes = []
+    for question in questions:
+        text, *flags = question.args
+        query_options = parser.parse_args(
+            ["query", text, *flags, "--limit", str(evals.FETCH_LIMIT)]
+        )
+        answer = _command(query_options, config, store)
+        files = list(
+            dict.fromkeys(
+                str(hit["file"]).rsplit(":", 1)[0] for hit in answer["results"]
+            )
+        )
+        outcomes.append(evals.judge(question, files))
+    return {
+        "file": str(options.file),
+        **evals.report(outcomes, everything=options.all),
+    }
 
 
 def _project_paths(root: Path, raw: Iterable[str]) -> list[str]:
@@ -886,7 +1016,7 @@ def _index_info(config: Config, store: Store, report: SyncReport) -> dict[str, A
 
 _LAUNCHER_TEMPLATE = """#!/usr/bin/env -S uv run --quiet --script
 # /// script
-# requires-python = ">=3.14"
+# requires-python = ">=3.15"
 # dependencies = ["atlas"]
 {sources}# ///
 # Atlas launcher: .atlas.json is looked up upwards from this file, not from the current directory.
@@ -961,6 +1091,8 @@ def build_resolver(
         EcmaResolver(index, ModuleResolver(paths, inputs.configs)),
         PythonResolver(index, PythonModules(paths)),
         GoResolver(index, GoModules(paths, inputs.configs)),
+        AnsibleResolver(index),
+        MarkdownResolver(index),
     )
 
 

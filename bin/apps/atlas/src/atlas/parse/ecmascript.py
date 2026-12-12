@@ -93,19 +93,31 @@ _BUILTIN_TYPES = frozenset(
     }
 )
 MAX_LINE_LENGTH = 1000
+MINIFIED_AVG_LINE_LENGTH = 100
+
+
+def _is_minified(source: bytes) -> bool:
+    lines = source.split(b"\n")
+    if max(map(len, lines)) <= MAX_LINE_LENGTH:
+        return False
+    # WHY: средняя длина, а не одна строка: в обычном компоненте бывает один длинный
+    # литерал, а в минифицированном файле и в файле данных (пути SVG) длинно всё.
+    return len(source) / len(lines) > MINIFIED_AVG_LINE_LENGTH
 
 
 def extract(path: str, source: bytes, language: Language) -> FileExtract:
     """Разобрать TS/JS-файл в узлы, синтаксические рёбра и ссылки.
 
-    Минифицированный файл (строка длиннее 1000 символов) не разбирается: связи в нём
-    нечитаемы, а разбор дорог.
+    Минифицированный файл не разбирается: связи в нём нечитаемы, а разбор дорог. Файл
+    считается минифицированным, когда в нём есть строка длиннее 1000 байт и средняя длина
+    строки больше 100 байт. Одна длинная строка в обычном компоненте (встроенные данные,
+    длинный литерал) не мешает разбору: у такого файла строки в среднем 30-60 байт.
 
     Returns:
         Узлы, ссылки, рёбра и ошибки разбора файла.
 
     """
-    if any(len(chunk) > MAX_LINE_LENGTH for chunk in source.split(b"\n")):
+    if _is_minified(source):
         file_node = _file_node(path, language, source.count(b"\n") + 1)
         return FileExtract(
             path, language, (file_node,), (), (), ("minified file skipped",)

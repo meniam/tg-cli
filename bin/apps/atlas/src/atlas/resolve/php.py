@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from atlas.records import NodeRow, RefRow
 
 
+# Методы, которые PHP сам добавляет каждому enum; объявить их в enum нельзя, узла у них нет.
+_ENUM_BUILTINS = frozenset({"cases", "from", "tryfrom"})
+
+
 class PhpResolver(BaseResolver):
     """Разрешение ссылок языка php."""
 
@@ -114,6 +118,17 @@ class PhpResolver(BaseResolver):
                 queue.extend(str(item) for item in node.meta.get(key, []))
 
     def _php_method_on(self, fqcn: str, method: str, via: str) -> Resolution:
+        enum = self._php_class(fqcn)
+        if (
+            enum is not None
+            and enum.kind == "enum"
+            and method.lower() in _ENUM_BUILTINS
+        ):
+            # WHY: cases(), from() и tryFrom() вшиты в язык, метода в проекте нет; вызов
+            # ведёт в узел enum, чтобы incoming/affected видели, кто его использует.
+            return Resolution(
+                RefStatus.RESOLVED, enum, Provenance.RESOLVED, 0.95, "php.enum-builtin"
+            )
         external_ancestor = False
         for current, node in self._php_hierarchy(fqcn):
             if node is None:

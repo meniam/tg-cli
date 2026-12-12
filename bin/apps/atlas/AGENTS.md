@@ -1,6 +1,6 @@
 # AGENTS.md — Atlas (build)
 
-This folder is an Atlas build from 2026-11-15, copied from the Atlas repository. Every update
+This folder is an Atlas build from 2026-12-06, copied from the Atlas repository. Every update
 overwrites the whole folder.
 
 - Do not edit anything here: changes are lost on the next update.

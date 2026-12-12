@@ -52,7 +52,7 @@ PARTS: dict[str, Part] = {
         (
             (
                 "language",
-                "files per language: php, typescript, tsx, python, go, markdown...",
+                "files per language: php, typescript, tsx, python, go, ansible, markdown...",
             ),
             (
                 "codebase",
@@ -162,10 +162,15 @@ PARTS: dict[str, Part] = {
             ("extends, implements, uses_trait", "inheritance"),
             ("instantiates", "creates an object of a class"),
             ("references", "mentions a symbol without calling it"),
+            ("attribute", "reads or writes an attribute of an object of a known class"),
             ("imports", "imports a module or symbol"),
             ("renders", "a component renders another"),
             ("routes_to", "a route leads to its handler"),
             ("requests", "a frontend function requests a route"),
+            (
+                "links",
+                "a Markdown note links to a note or file: [[Note]], [text](path.md)",
+            ),
         ),
     ),
     "provenance": Part(
@@ -181,9 +186,22 @@ PARTS: dict[str, Part] = {
         ("graph", "coverage"),
         "graph coverage per language",
         (
-            ("files", "source files with symbols, generated ones excluded"),
+            (
+                "files",
+                "source files with symbols, generated ones and entry points excluded",
+            ),
             ("covered", "files that another file depends on by a proven link"),
-            ("share", "covered / files; an uncovered file is an entry point or a gap"),
+            ("share", "covered / files; an uncovered file here is a gap in the graph"),
+            (
+                "entry_points",
+                "files the framework calls itself, counted apart: files and covered; "
+                "an entry point is a file with a symbol that a route targets, that carries "
+                "#[Route], #[AsController], #[AsCommand], #[AsMessageHandler], "
+                "#[AsEventListener] or #[ApiResource], or that extends or implements a "
+                "framework base (form type, Twig extension, event subscriber, validator, "
+                "voter, phpstan rule), directly or through a project class; "
+                "shown when the language has any",
+            ),
         ),
     ),
     "kind": Part(

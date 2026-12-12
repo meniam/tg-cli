@@ -38,6 +38,13 @@
         "apps": {"$ref": "#/$defs/strings", "description": "Application contours (Symfony environments)"}
       }
     },
+    "ansible": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roots": {"$ref": "#/$defs/strings", "description": "Ansible directories (roles, playbooks, inventory); YAML and Jinja templates inside are analyzed even outside paths.code"}
+      }
+    },
     "bridges": {
       "type": "object",
       "additionalProperties": false,
@@ -80,6 +87,35 @@
             ]
           },
           "description": "Term -> search variants: an array or a comma-separated string"
+        },
+        "default_scopes": {
+          "$ref": "#/$defs/strings",
+          "description": "Custom scopes searched without --scope, besides the built-in ones: names or masks such as script-*"
+        },
+        "scope_bonus": {
+          "type": "object",
+          "additionalProperties": {"type": "integer"},
+          "description": "Score added to records of a scope: name or mask -> integer, e.g. script-* -> 60; built-in defaults: documentation and agent 60, source and test 10, custom 0"
+        },
+        "identity_fields": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {"type": "string"},
+              {"type": "array", "items": {"type": "string"}, "minItems": 1}
+            ]
+          },
+          "description": "YAML header fields that identify a card: a field name or a group of names; a card whose value is named in the query ranks above mentions, e.g. [\"ip\", \"host\", [\"hypervisor\", \"vmid\"]]"
+        },
+        "stop_words": {
+          "$ref": "#/$defs/strings",
+          "description": "Words dropped from queries besides the built-in list of question and chatter words, e.g. a project's own filler"
+        },
+        "synonym_weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Weight of a search.synonyms variant against the word typed in the query, 1 by default"
         }
       }
     }

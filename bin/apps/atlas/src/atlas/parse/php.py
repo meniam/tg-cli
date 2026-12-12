@@ -5,6 +5,7 @@ namespace. Разрешателю остаётся найти узел по по
 определяется из типов свойств и параметров и из присваиваний ``new``.
 """
 
+import re
 from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -80,6 +81,12 @@ _PSEUDO_TYPES = frozenset(
     }
 )
 _ATTRIBUTE_TYPES = frozenset({"attribute_list"})
+# WHY: tree-sitter-php (0.24 и 0.25) не принимает ключевое слово в роли имени именованного
+# аргумента: `foo(list: $x)`, а также print, new, include(_once), require(_once), clone, yield.
+# Это валидный PHP 8.0+. Грамматика оставляет ERROR на месте двоеточия, а значение разбирает
+# как выражение: `list` даёт ERROR рядом с обычным `argument`, остальные слова превращают
+# значение в `print_intrinsic`, `clone_expression` и подобные. Файл при этом цел.
+_KEYWORD_NAME = re.compile(r"\w+")
 
 
 def extract(path: str, source: bytes) -> FileExtract:
@@ -87,7 +94,7 @@ def extract(path: str, source: bytes) -> FileExtract:
     tree = parser_for(Language.PHP).parse(source)
     extractor = _PhpExtractor(path)
     extractor.run(tree.root_node)
-    errors = ("syntax errors in file",) if tree.root_node.has_error else ()
+    errors = ("syntax errors in file",) if _has_syntax_errors(tree.root_node) else ()
     nodes = extractor.nodes
     if extractor.all_uses and nodes and nodes[0].kind is NodeKind.FILE:
         nodes[0] = replace(
@@ -101,6 +108,60 @@ def extract(path: str, source: bytes) -> FileExtract:
         edges=tuple(extractor.edges),
         errors=errors,
     )
+
+
+def _keyword_argument(argument: TsNode) -> tuple[str, TsNode, TsNode] | None:
+    """Именованный аргумент с ключевым словом вместо имени: (имя, значение, ERROR)."""
+    if argument.type != "argument" or argument.child_by_field_name("name") is not None:
+        return None
+    children = argument.named_children
+    if not children:
+        return None
+    previous = argument.prev_named_sibling
+    if previous is not None and previous.type == "ERROR":
+        label = text(previous).strip().removesuffix(":").rstrip()
+        if text(previous).strip().endswith(":") and _KEYWORD_NAME.fullmatch(label):
+            return label, children[0], previous
+    parts = children[0].children if len(children) == 1 else []
+    if (
+        len(parts) >= 3
+        and not parts[0].is_named
+        and parts[1].type == "ERROR"
+        and text(parts[1]).strip() == ":"
+        and _KEYWORD_NAME.fullmatch(text(parts[0]))
+    ):
+        value = parts[2]
+        if value.type == "array_element_initializer" and value.named_children:
+            value = value.named_children[0]
+        return text(parts[0]), value, parts[1]
+    return None
+
+
+def _is_keyword_argument_error(node: TsNode) -> bool:
+    """ERROR-узел оставлен грамматикой на месте `ключевое_слово:` в вызове."""
+    grand = node.parent.parent if node.parent is not None else None
+    for candidate in (node.next_named_sibling, grand):
+        found = _keyword_argument(candidate) if candidate is not None else None
+        if found is not None and found[2].id == node.id:
+            return True
+    return False
+
+
+def _has_syntax_errors(root: TsNode) -> bool:
+    """Есть ли в дереве настоящая синтаксическая ошибка, без известных ложных."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not node.has_error:
+            continue
+        if node.type == "ERROR":
+            if not _is_keyword_argument_error(node):
+                return True
+        elif not node.children:
+            return True  # MISSING-узел
+        else:
+            stack.extend(node.children)
+    return False
 
 
 class _Scope:
@@ -629,6 +690,10 @@ class _PhpExtractor:
         named: dict[str, Any] = {}
         for argument in arguments.named_children:
             if argument.type != "argument":
+                continue
+            keyword = _keyword_argument(argument)
+            if keyword is not None:
+                named[keyword[0]] = self._value(keyword[1], owner, scope)
                 continue
             name_node = argument.child_by_field_name("name")
             values = [

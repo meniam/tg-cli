@@ -24,6 +24,13 @@ Binding = TypedDict(
         "module": str,
         "names": list[str],
         "package": str,
+        "ansible": str,
+        "root": str,
+        "scope": str,
+        "anchor": str,
+        "alt": str,
+        "wiki": bool,
+        "embed": bool,
     },
     total=False,
 )
@@ -43,8 +50,13 @@ def read_binding(value: object) -> Binding | None:
         "fqcn",
         "module",
         "package",
+        "ansible",
+        "root",
+        "scope",
+        "anchor",
+        "alt",
     }
-    booleans = {"local", "self", "static", "attribute", "ret"}
+    booleans = {"local", "self", "static", "attribute", "ret", "wiki", "embed"}
     lists = {"functions", "names"}
     for key, item in value.items():
         if key in strings:

@@ -20,6 +20,7 @@ class Language(StrEnum):
     JAVASCRIPT = "javascript"
     PYTHON = "python"
     GO = "go"
+    ANSIBLE = "ansible"
     MARKDOWN = "markdown"
 
 
@@ -37,6 +38,13 @@ class NodeKind(StrEnum):
     CONSTANT = "constant"
     TYPE = "type"
     ROUTE = "route"
+    PLAY = "play"
+    ROLE = "role"
+    TASK = "task"
+    HANDLER = "handler"
+    VARIABLE = "variable"
+    GROUP = "group"
+    HOST = "host"
 
 
 TYPE_KINDS = frozenset(
@@ -56,9 +64,13 @@ class EdgeKind(StrEnum):
     IMPLEMENTS = "implements"
     USES_TRAIT = "uses_trait"
     REFERENCES = "references"
+    # Чтение или запись атрибута объекта с известным классом: ``report.verdict``.
+    ATTRIBUTE = "attribute"
     RENDERS = "renders"
     ROUTES_TO = "routes_to"
     REQUESTS = "requests"
+    # Заметка ссылается на заметку или файл: ``[[Заметка]]``, ``![[Заметка]]``, ``[текст](путь.md)``.
+    LINKS = "links"
 
 
 class Provenance(StrEnum):
@@ -204,6 +216,8 @@ class FileExtract:
     chunks: tuple[Chunk, ...] = ()
     generated: bool = False
     http_calls: tuple[HttpCall, ...] = ()
+    # Скалярные поля YAML-шапки Markdown: по ним работает ``query --where``.
+    fields: tuple[tuple[str, str], ...] = ()
 
 
 def node_id(kind: NodeKind, path: str, qualified_name: str) -> str:

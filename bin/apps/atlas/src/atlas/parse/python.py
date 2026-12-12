@@ -55,6 +55,25 @@ _EXCEPT = frozenset({"except_clause", "except_group_clause"})
 _ENUM_BASES = frozenset({"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"})
 _SKIPPED_BASES = frozenset({"object", "Generic", "Protocol", "ABC"})
 _STATIC_DECORATORS = frozenset({"staticmethod", "classmethod"})
+# Контейнеры с одним типом элемента: ``for x in items`` даёт ``x`` тип ``T`` у ``items: list[T]``.
+_ELEMENT_CONTAINERS = frozenset(
+    {
+        "list",
+        "List",
+        "set",
+        "Set",
+        "frozenset",
+        "FrozenSet",
+        "Sequence",
+        "MutableSequence",
+        "Iterable",
+        "Iterator",
+        "Collection",
+        "AbstractSet",
+        "deque",
+        "Deque",
+    }
+)
 _TYPE_WRAPPERS = frozenset(
     {
         "Optional",
@@ -114,6 +133,8 @@ class _Scope:
         self.owner = owner
         self.receiver = receiver
         self.variables: dict[str, Binding | None] = {}
+        # Тип элемента контейнера: ``items: list[Foo]`` даёт ``items`` -> привязка ``Foo``.
+        self.elements: dict[str, Binding] = {}
         self.functions: dict[str, str] = {}
 
     def assign(self, variable: str, binding: Binding | None) -> None:
@@ -130,6 +151,13 @@ class _Scope:
         while scope is not None:
             yield scope
             scope = scope.outer
+
+    def element_of(self, name: str) -> Binding | None:
+        """Привязка элемента контейнера переменной ``name``, если она известна."""
+        for scope in self.chain():
+            if name in scope.variables:
+                return scope.elements.get(name)
+        return None
 
     def lookup(self, name: str) -> tuple[bool, Binding | None]:
         """Известна ли переменная и её тип, если он известен."""
@@ -446,6 +474,7 @@ class _PythonExtractor:
                 expects_receiver = False
                 continue
             scope.assign(name, self._annotation_binding(type_node))
+            self._remember_element(scope, name, type_node)
         body = definition.child_by_field_name("body")
         if body is not None:
             self._collect_assignments(body, scope)
@@ -738,6 +767,15 @@ class _PythonExtractor:
         binding = self.binding(name)
         return binding if ("from" in binding or "local" in binding) else None
 
+    def _remember_element(
+        self, scope: _Scope, name: str, annotation: TsNode | None
+    ) -> None:
+        """Запомнить класс элемента для ``name: list[Foo]``, чтобы цикл по ней знал тип."""
+        element = _element_type(annotation) if annotation is not None else None
+        binding = self._known(element) if element else None
+        if binding is not None:
+            scope.elements[name] = binding
+
     def _annotation_binding(self, annotation: TsNode | None) -> Binding | None:
         """Привязка класса из аннотации, если тип однозначен: ``Foo``, ``Foo | None``."""
         name = _single_type(annotation) if annotation is not None else None
@@ -840,12 +878,25 @@ class _PythonExtractor:
                                 node.child_by_field_name("right"), scope
                             )
                         scope.assign(text(left), binding)
+                        self._remember_element(
+                            scope, text(left), node.child_by_field_name("type")
+                        )
                     elif left.type in {"pattern_list", "tuple_pattern", "list_pattern"}:
                         for target in _identifiers(left):
                             scope.assign(target, None)
                 case "for_statement" | "for_in_clause":
-                    for target in _identifiers(node.child_by_field_name("left")):
-                        scope.assign(target, None)
+                    left = node.child_by_field_name("left")
+                    right = node.child_by_field_name("right")
+                    element = (
+                        scope.element_of(text(right))
+                        if left is not None
+                        and left.type == "identifier"
+                        and right is not None
+                        and right.type == "identifier"
+                        else None
+                    )
+                    for target in _identifiers(left):
+                        scope.assign(target, element)
                 case "as_pattern_target":
                     for target in _identifiers(node):
                         scope.assign(target, None)
@@ -861,6 +912,8 @@ class _PythonExtractor:
             match node.type:
                 case "call":
                     self._call(node, source, scope)
+                case "attribute":
+                    self._attribute(node, source, scope)
                 case "import_statement" | "import_from_statement":
                     self._import_refs(node, source)
                 case kind if kind in _EXCEPT:
@@ -886,6 +939,38 @@ class _PythonExtractor:
             if len(values) >= 2:
                 self._name_refs(values[1], source)
         self._callee(function, source, scope)
+
+    def _attribute(self, node: TsNode, source: str, scope: _Scope) -> None:
+        """Обращение к атрибуту не в роли вызываемого: ``report.verdict``.
+
+        Только когда получатель — имя с известным классом: параметр с аннотацией, переменная
+        с выведенным типом, ``self`` или ``cls``. Остальное было бы догадкой.
+        """
+        parent = node.parent
+        if (
+            parent is not None
+            and parent.type == "call"
+            and parent.child_by_field_name("function") == node
+        ):
+            return
+        receiver = node.child_by_field_name("object")
+        attribute = node.child_by_field_name("attribute")
+        if receiver is None or attribute is None or receiver.type != "identifier":
+            return
+        name = text(receiver)
+        owner = scope.receiver_owner(name)
+        if owner is not None:
+            context: Binding = {
+                "recv": "type",
+                "type": {"name": owner.qualified, "local": True},
+                "self": True,
+            }
+        else:
+            known, variable = scope.lookup(name)
+            if not known or variable is None:
+                return
+            context = {"recv": "type", "type": variable}
+        self._ref(source, text(attribute), EdgeKind.ATTRIBUTE, attribute, context)
 
     def _callee(self, function: TsNode, source: str, scope: _Scope) -> None:
         """Ссылка на вызываемое: функцию, класс или метод с известным типом получателя."""
@@ -1130,6 +1215,43 @@ def _single_type(node: TsNode) -> str | None:
             return name
         case _:
             return None
+
+
+def _element_type(node: TsNode) -> str | None:
+    """Класс элемента из аннотации контейнера: ``list[Foo]``, ``Sequence[Foo]``, ``set[Foo]``.
+
+    Для ``tuple[Foo, ...]`` — ``Foo``; для словарей и кортежей разных типов — ``None``.
+
+    Returns:
+        Имя класса элемента или ``None``, если тип элемента не один.
+    """
+    if node.type == "type":
+        return _element_type(node.named_children[0]) if node.named_children else None
+    if node.type not in {"generic_type", "subscript"}:
+        return None
+    head = node.named_children[0] if node.named_children else None
+    name = _dotted(head) if head is not None else None
+    if name is None:
+        return None
+    tail = name.rsplit(".", 1)[-1]
+    arguments = [
+        child.named_children[0]
+        if child.type == "type" and child.named_children
+        else child
+        for child in node.named_children[1:]
+        if child.type != "comment"
+    ]
+    if len(arguments) == 1 and arguments[0].type == "type_parameter":
+        arguments = list(arguments[0].named_children)
+    if tail in _ELEMENT_CONTAINERS and len(arguments) == 1:
+        return _single_type(arguments[0])
+    if (
+        tail in {"tuple", "Tuple"}
+        and len(arguments) == 2
+        and arguments[1].type == "ellipsis"
+    ):
+        return _single_type(arguments[0])
+    return None
 
 
 def _names_in(node: TsNode, *, strings: bool) -> Iterator[TsNode]:

@@ -10,20 +10,29 @@ import math
 import re
 import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from atlas import lang
 from atlas.errors import AtlasError
 from atlas.query import location
-from atlas.text import normalize
+from atlas.text import frontmatter, normalize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     from atlas.store.db import Store
 
 CANDIDATE_LIMIT = 300
+# WHY: запись, где слова запроса совпали с заголовком или путём, нельзя терять только из-за
+# bm25. Карточка хоста («host: stat», 20 строк) стояла 326-й среди 4694 совпадений и не
+# доходила до оценки, а подъём CANDIDATE_LIMIT до 1000 стоил +95 мс на запрос. Поэтому за
+# пределами CANDIDATE_LIMIT просматриваются ещё RESCUE_SCAN записей по заголовку, пути и
+# символам, и до RESCUE_LIMIT из них, где совпала половина веса запроса, идут в оценку.
+RESCUE_SCAN = 3000
+RESCUE_LIMIT = 100
+RESCUE_SHARE = 0.5
 PER_FILE = 2
 PREFIX_MIN_LENGTH = 4
 BUILTIN_SCOPES = ("source", "test", "documentation", "agent")
@@ -161,6 +170,31 @@ STOP_WORDS = frozenset(
         "связана",
         "связано",
         "связаны",
+        # Разговорные слова вопроса «что знаем про X»: предмета они не называют, а редкое
+        # «знаем» весило 1.0 и вытесняло «хост» и «stat» (0.09 и 0.17). Проект дополняет
+        # список ключом ``search.stop_words``.
+        "знаем",
+        "знаешь",
+        "знаете",
+        "знает",
+        "знают",
+        "знаю",
+        "известно",
+        "хочу",
+        "хотим",
+        "хотел",
+        "хотела",
+        "покажи",
+        "покажите",
+        "расскажи",
+        "расскажите",
+        "объясни",
+        "объясните",
+        "подскажи",
+        "подскажите",
+        "скажи",
+        "скажите",
+        "интересует",
         "a",
         "an",
         "and",
@@ -201,6 +235,12 @@ _FIELD_WEIGHTS_TERM = {
 # (docs/api-platform.md), вытесняли код из ответов на вопросы. Подобрано на стенде bench/.
 _SCOPE_BONUS = {"agent": 60, "documentation": 60, "source": 10, "test": 10}
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*(?:(?:\\|::|\.)[A-Za-z_$][\w$]*)*")
+# Имена каталогов и файлов парка: node-exporter-audit, ru-db-haproxy02. Только латиница и цифры:
+# русские «что-то», «по-моему» именами не считаются.
+HYPHEN_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
+# Адрес IPv4, при желании с маской: ``172.16.1.37``, ``10.0.0.0/8``. Для индекса это четыре
+# числа через пробел, и по отдельности «172», «16» и «37» находятся в каждом втором документе.
+IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?(?!\w)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +249,10 @@ class _Group:
 
     word: str
     variants: tuple[str, ...]
+    # Варианты из ``search.synonyms``: подмножество ``variants``, весят меньше слова запроса.
+    synonyms: tuple[str, ...] = ()
+    # Адрес целиком: ищется фразой из соседних слов и без префикса, ``…1.37`` не находит ``…1.370``.
+    exact: bool = False
 
 
 class Candidate(TypedDict):
@@ -225,6 +269,8 @@ class Candidate(TypedDict):
     search_relations: str
     search_content: str
     generated: bool
+    # Скалярные поля YAML-шапки документа (``files.fields``): личность карточки.
+    fields: dict[str, str]
 
 
 class Score(TypedDict):
@@ -235,6 +281,8 @@ class Score(TypedDict):
     coverage: float
     matched_in: list[str]
     exact: NotRequired[bool]
+    explain: NotRequired[dict[str, Any]]
+    checked: NotRequired[str]
 
 
 class SearchHit(Score):
@@ -261,8 +309,24 @@ def search(
     scopes: Sequence[str] = (),
     files_only: bool = False,
     custom_scopes: Sequence[str] = (),
+    default_scopes: Sequence[str] = (),
+    scope_bonus: Mapping[str, int] | None = None,
+    synonym_weight: float = 1.0,
+    explain: bool = False,
+    stop_words: Collection[str] = (),
+    where: Sequence[str] = (),
+    identity_fields: Sequence[Sequence[str]] = (),
 ) -> dict[str, Any]:
     """Найти записи по запросу; с ``files_only`` — только файлы, лучшие первыми.
+
+    Без ``scopes`` ищет по встроенным областям и по своим из ``default_scopes``
+    (``search.default_scopes`` в конфигурации); явный ``scopes`` их заменяет.
+    ``scope_bonus`` перекрывает встроенные бонусы областей, ``synonym_weight`` — вес варианта
+    из синонимов относительно слова запроса. С ``explain`` каждая запись несёт разбор очков.
+    ``where`` оставляет документы, у которых поле YAML-шапки отвечает условию
+    (``checked<2026-10-01``); условия соединяются по «и». ``identity_fields`` — поля шапки,
+    по которым карточка опознаётся: значение совпало со словом запроса — карточка идёт выше
+    упоминаний; группа из нескольких полей (``hypervisor``, ``vmid``) совпадает целиком.
 
     Returns:
         JSON-совместимый ответ с результатами и сигналами полноты.
@@ -271,8 +335,9 @@ def search(
         AtlasError: В запросе нет значимых слов или фильтр назван неизвестным значением.
     """
     _check_filters(kinds, scopes, custom_scopes)
+    conditions = _where_conditions(store, where)
     normalized = normalize(text)
-    groups = _groups(normalized, synonyms, text)
+    groups = _groups(normalized, synonyms, text, stop_words)
     if not groups:
         raise AtlasError(f"No meaningful words in the query: {text!r}")
     limit = max(1, min(500 if files_only else 50, limit))
@@ -292,7 +357,13 @@ def search(
     ]
     weights = _weights(store, frequencies)
     candidates, total = _candidates(
-        store, expressions, weights, kinds, scopes or BUILTIN_SCOPES
+        store,
+        expressions,
+        weights,
+        kinds,
+        scopes or (*BUILTIN_SCOPES, *default_scopes),
+        groups,
+        conditions,
     )
 
     identifiers = [
@@ -300,32 +371,55 @@ def search(
         for token in text.split()
         if IDENTIFIER.fullmatch(token) and is_code_like(token)
     ]
+    identifiers += ip_addresses(text)
+    names = hyphen_names(text)
+    spoken = _spoken(text)
+    bonuses = {**_SCOPE_BONUS, **(scope_bonus or {})}
     results: list[SearchHit] = []
     for row in candidates:
         fields = _fields(row)
-        match = _score(fields, normalized, groups, weights, row)
+        match = _score(
+            fields,
+            normalized,
+            groups,
+            weights,
+            row,
+            scope_bonus=bonuses,
+            synonym_weight=synonym_weight,
+            explain=explain,
+        )
         bonus, exact = _identifier_bonus(row, identifiers)
-        match["score"] += bonus
-        if identifiers:
-            match["exact"] = exact
+        name_points, name_exact = _name_bonus(row, names)
+        bonus += name_points
+        exact = exact or name_exact
+        who = _identity_bonus(row, identity_fields, spoken)
+        match["score"] += bonus + who
+        if "explain" in match:
+            if bonus:
+                match["explain"]["bonus"]["identifier"] = bonus
+            if who:
+                match["explain"]["bonus"]["identity"] = who
+        if identifiers or names or who:
+            match["exact"] = exact or bool(who)
         if len(match["missed"]) == len(groups):
             continue
-        results.append(
-            {
-                **match,
-                "kind": row["kind"],
-                "scope": row["scope"],
-                "path": row["path"],
-                "start_line": row["start_line"],
-                "end_line": row["end_line"],
-                "title": row["title"],
-                "symbols": row["symbols"],
-                "generated": row["generated"],
-                "snippet": _snippet(
-                    row["content"], [v for g in groups for v in g.variants]
-                ),
-            }
-        )
+        hit: SearchHit = {
+            **match,
+            "kind": row["kind"],
+            "scope": row["scope"],
+            "path": row["path"],
+            "start_line": row["start_line"],
+            "end_line": row["end_line"],
+            "title": row["title"],
+            "symbols": row["symbols"],
+            "generated": row["generated"],
+            "snippet": _snippet(
+                row["content"], [v for g in groups for v in g.variants]
+            ),
+        }
+        if checked := _checked(row):
+            hit["checked"] = checked
+        results.append(hit)
     # WHY: имя из кода в запросе делит выдачу на ярусы. Запись с точным вхождением
     # «AclDomain» всегда выше записи, где совпали только части «acl» и «domain» — например,
     # через путь src/Domain/Acl/, который есть у любого файла каталога.
@@ -355,10 +449,10 @@ def search(
             meta["partial_files"] = len(partial)
         return {"meta": meta, "files": files[:limit]}
     limited = _limit_per_file(results, limit)
-    return {
-        "meta": _meta(groups, missing, total),
-        "results": [_public(result) for result in limited],
-    }
+    meta = _meta(groups, missing, total)
+    if explain and (stopped := _stopped(normalized, stop_words)):
+        meta["stop_words"] = stopped
+    return {"meta": meta, "results": [_public(result) for result in limited]}
 
 
 def _meta(groups: Sequence[_Group], missing: list[str], total: int) -> dict[str, Any]:
@@ -384,6 +478,76 @@ def _meta(groups: Sequence[_Group], missing: list[str], total: int) -> dict[str,
     return meta
 
 
+def _stopped(normalized: str, stop_words: Collection[str]) -> list[str]:
+    """Слова запроса, отброшенные как стоп-слова: их порядок и повторы сохранены без дублей."""
+    return list(
+        dict.fromkeys(
+            term
+            for term in normalized.split(" ")
+            if len(term) >= 2 and (term in STOP_WORDS or term in stop_words)
+        )
+    )
+
+
+_WHERE = re.compile(r"\s*([A-Za-z_][\w-]*)\s*(<=|>=|!=|=|~|<|>)\s*(.*?)\s*")
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _where_conditions(store: Store, where: Sequence[str]) -> list[tuple[str, Any]]:
+    """Условия ``--where`` как SQL по JSON-полю ``files.fields``.
+
+    ``ПОЛЕ ОПЕРАТОР ЗНАЧЕНИЕ``, оператор ``<``, ``<=``, ``>``, ``>=``, ``=``, ``!=`` или
+    ``~`` (поле со словами через пробел содержит слово: ``tags~план``). Число сравнивается как число, остальное как текст: даты ISO (``2026-10-01``)
+    упорядочены как строки. Документ без поля условию не отвечает, в том числе при ``!=``.
+
+    Returns:
+        Фрагменты SQL с одним параметром каждый.
+
+    Raises:
+        AtlasError: Условие записано неверно или такого поля нет ни в одном документе.
+    """
+    if not where:
+        return []
+    known = sorted(
+        str(row[0])
+        for row in store.execute(
+            "SELECT DISTINCT j.key FROM files f, json_each(f.fields) j "
+            "WHERE f.fields IS NOT NULL"
+        )
+    )
+    conditions: list[tuple[str, Any]] = []
+    for expression in where:
+        parsed = _WHERE.fullmatch(expression)
+        if parsed is None or not parsed.group(3):
+            raise AtlasError(
+                f"Bad --where {expression!r}: expected FIELD OPERATOR VALUE, "
+                "e.g. checked<2026-10-01",
+                operators=["<", "<=", ">", ">=", "=", "!=", "~"],
+            )
+        field, operator, raw = parsed.groups()
+        if field not in known:
+            raise AtlasError(
+                f"Unknown --where field {field}: no document header has it.",
+                allowed_fields=known,
+            )
+        value = raw.strip("\"'")
+        column = f"json_extract(f.fields, '$.\"{field}\"')"
+        if operator == "~":
+            conditions.append(
+                (f"' ' || {column} || ' ' LIKE ? ESCAPE '\\'", f"% {_like(value)} %")
+            )
+        elif _NUMBER.fullmatch(value):
+            conditions.append((f"CAST({column} AS REAL) {operator} ?", float(value)))
+        else:
+            conditions.append((f"{column} {operator} ?", value))
+    return conditions
+
+
+def _like(value: str) -> str:
+    """Значение для ``LIKE`` без подстановочных знаков."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _check_filters(
     kinds: Sequence[str], scopes: Sequence[str], custom_scopes: Sequence[str]
 ) -> None:
@@ -407,7 +571,10 @@ def _check_filters(
 
 
 def _groups(
-    normalized: str, synonyms: Mapping[str, Sequence[str]], raw: str = ""
+    normalized: str,
+    synonyms: Mapping[str, Sequence[str]],
+    raw: str = "",
+    stop_words: Collection[str] = (),
 ) -> list[_Group]:
     """Слова запроса с вариантами: основа русского слова, английские термины, транслит.
 
@@ -417,32 +584,62 @@ def _groups(
         Значимые слова с вариантами поиска.
 
     """
+    index = _synonym_index(synonyms)
+    addresses = ip_addresses(raw)
+    if addresses:
+        normalized = normalize(IPV4.sub(" ", raw))
     proper = {
         normalize(token)
         for token in raw.split()
         if re.fullmatch(r"[А-ЯЁ][а-яё]+", token)
     }
-    groups: list[_Group] = []
-    seen: set[tuple[str, ...]] = set()
+    groups: list[_Group] = [
+        _Group(address, (normalize(address),), exact=True) for address in addresses
+    ]
+    seen: set[tuple[str, ...]] = {group.variants for group in groups}
     for term in normalized.split(" "):
-        if len(term) < 2 or term in STOP_WORDS:
+        if len(term) < 2 or term in STOP_WORDS or term in stop_words:
             continue
-        candidates = [term]
+        literal = [term]
+        extra: list[str] = []
         if lang.is_cyrillic(term):
             base = lang.stem(term)
-            candidates = [base, *lang.english(term, base)]
+            literal = [base, *lang.english(term, base)]
             if term in proper:
-                candidates.append(lang.translit(base))
-            candidates += synonyms.get(base, ())
-        candidates += synonyms.get(term, ())
-        variants = tuple(
-            v for v in dict.fromkeys(normalize(c) for c in candidates) if v
+                literal.append(lang.translit(base))
+            extra += index.get(base, ())
+        extra += index.get(term, ())
+        words = tuple(v for v in dict.fromkeys(normalize(c) for c in literal) if v)
+        from_synonyms = tuple(
+            v
+            for v in dict.fromkeys(normalize(c) for c in extra)
+            if v and v not in words
         )
+        variants = (*words, *from_synonyms)
         if not variants or variants in seen:
             continue
         seen.add(variants)
-        groups.append(_Group(term, variants))
+        groups.append(_Group(term, variants, from_synonyms))
     return groups
+
+
+def _synonym_index(synonyms: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:
+    """Синонимы по ключу и по основе ключа: «вывел» в конфигурации сработает на «выведен».
+
+    Запрос ищет синонимы по основе слова, поэтому ключ, написанный словом целиком, раньше
+    молча не срабатывал.
+
+    Returns:
+        Варианты по ключу и по основе русского ключа.
+    """
+    index: dict[str, list[str]] = {}
+    for key, variants in synonyms.items():
+        keys = {key}
+        if lang.is_cyrillic(key):
+            keys.add(lang.stem(key))
+        for name in keys:
+            index.setdefault(name, []).extend(variants)
+    return index
 
 
 def _weights(store: Store, frequencies: Sequence[int]) -> list[float]:
@@ -469,7 +666,8 @@ def _match_expression(group: _Group) -> str:
     parts = []
     for variant in group.variants:
         quoted = '"' + variant.replace('"', '""') + '"'
-        parts.append(quoted + "*" if len(variant) >= PREFIX_MIN_LENGTH else quoted)
+        prefix = len(variant) >= PREFIX_MIN_LENGTH and not group.exact
+        parts.append(quoted + "*" if prefix else quoted)
     return " OR ".join(parts)
 
 
@@ -479,8 +677,19 @@ def _candidates(
     weights: Sequence[float],
     kinds: Sequence[str],
     scopes: Sequence[str],
+    groups: Sequence[_Group],
+    conditions: Sequence[tuple[str, Any]] = (),
 ) -> tuple[list[Candidate], int]:
-    """Кандидаты: сначала больший суммарный вес совпавших слов, затем bm25."""
+    """Кандидаты: лучшие по весу совпавших слов и bm25, плюс совпавшие по имени.
+
+    Первые ``CANDIDATE_LIMIT`` идут по весу совпавших слов, затем bm25. За ними
+    просматриваются ещё ``RESCUE_SCAN`` записей: те, где заголовок, путь и символы
+    покрывают ``RESCUE_SHARE`` веса запроса, добираются до ``RESCUE_LIMIT`` штук. Без этого
+    короткая запись с точным именем (карточка хоста) вылетала из пула из-за bm25.
+
+    Returns:
+        Кандидаты с текстами и общее число совпавших записей.
+    """
     union = " UNION ALL ".join(
         "SELECT rowid AS id, rank, ? AS weight FROM chunks_fts WHERE chunks_fts MATCH ?"
         for _ in expressions
@@ -493,24 +702,42 @@ def _candidates(
     if kinds:
         filters.append(f"c.kind IN ({', '.join('?' for _ in kinds)})")
         params.extend(kinds)
+    for fragment, value in conditions:
+        filters.append(fragment)
+        params.append(value)
     where = " AND ".join(filters)
     hits = (
         f"SELECT id, sum(weight) AS hits, sum(rank) AS rank FROM ({union}) GROUP BY id"  # noqa: S608  # фрагменты из литералов
     )
     # WHY: материализуем только id и веса. COUNT и выдача используют один набор,
-    # а тексты и JSON читаются лишь для первых CANDIDATE_LIMIT фрагментов.
-    rows = store.execute(
+    # а тексты и JSON читаются лишь для отобранных фрагментов.
+    ranked = store.execute(
         f"WITH hits AS MATERIALIZED ({hits}), filtered AS MATERIALIZED ("  # noqa: S608  # SQL-фрагменты — литералы, значения переданы параметрами
         f"SELECT h.id, h.hits, h.rank FROM hits h JOIN chunks c ON c.id=h.id "
         f"JOIN files f ON f.id=c.file_id WHERE {where}) "
-        "SELECT c.kind, f.scope, f.path, c.start_line, c.end_line, c.title, c.symbols, "
-        "c.content, f.search_relations, c.search_content, f.generated, "
-        "(SELECT count(*) FROM filtered) "
+        "SELECT h.id, c.title, f.path, c.symbols, (SELECT count(*) FROM filtered) "
         "FROM (SELECT * FROM filtered ORDER BY hits DESC, rank ASC, id LIMIT ?) h "
         "JOIN chunks c ON c.id=h.id JOIN files f ON f.id=c.file_id "
         "ORDER BY h.hits DESC, h.rank ASC, h.id",
-        [*params, CANDIDATE_LIMIT],
+        [*params, CANDIDATE_LIMIT + RESCUE_SCAN],
     ).fetchall()
+    if not ranked:
+        return [], 0
+    total = int(ranked[0][-1])
+    chosen = [int(row[0]) for row in ranked[:CANDIDATE_LIMIT]]
+    chosen += _rescued(ranked[CANDIDATE_LIMIT:], groups, weights)
+    marks = ", ".join("?" for _ in chosen)
+    rows = {
+        int(row[0]): row[1:]
+        for row in store.execute(
+            "SELECT c.id, c.kind, f.scope, f.path, c.start_line, c.end_line, c.title, "  # noqa: S608  # метки позиций — литералы
+            "c.symbols, c.content, f.search_relations, c.search_content, f.generated, "
+            "f.fields "
+            f"FROM chunks c JOIN files f ON f.id=c.file_id WHERE c.id IN ({marks})",
+            chosen,
+        )
+    }
+    rows_in_order = [rows[chunk_id] for chunk_id in chosen]
     candidates: list[Candidate] = [
         {
             "kind": kind,
@@ -524,6 +751,7 @@ def _candidates(
             "search_relations": search_relations,
             "search_content": zlib.decompress(search_content).decode("utf-8"),
             "generated": bool(generated),
+            "fields": json.loads(fields) if fields else {},
         }
         for (
             kind,
@@ -537,10 +765,49 @@ def _candidates(
             search_relations,
             search_content,
             generated,
-            _total,
-        ) in rows
+            fields,
+        ) in rows_in_order
     ]
-    return candidates, int(rows[0][-1]) if rows else 0
+    return candidates, total
+
+
+def _rescued(
+    tail: Sequence[Sequence[Any]], groups: Sequence[_Group], weights: Sequence[float]
+) -> list[int]:
+    """Записи за пределом ``CANDIDATE_LIMIT``, где имя совпало с запросом.
+
+    Заголовок, путь и символы записи покрывают долю веса запроса: слово совпало в имени —
+    его вес в сумме. Берутся записи с долей не ниже ``RESCUE_SHARE``, лучшие первыми.
+
+    Returns:
+        Идентификаторы записей, не больше ``RESCUE_LIMIT``.
+    """
+    if not tail:
+        return []
+    patterns = [_term_pattern(group.variants, exact=group.exact) for group in groups]
+    # WHY: normalize стоит дороже всего остального в этой функции, а пути и заголовки
+    # соседних записей одного файла повторяются. Строка без единого варианта запроса
+    # совпасть не может: её отбрасывает дешёвая проверка подстрокой до normalize.
+    normalized = lru_cache(maxsize=4096)(normalize)
+    variants = tuple({v for group in groups for v in group.variants})
+    needed = RESCUE_SHARE * (sum(weights) or 1.0)
+    scored: list[tuple[float, int, int]] = []
+    for position, (chunk_id, title, path, symbols, _total) in enumerate(tail):
+        raw = f"{title} {path} {symbols}".lower()
+        if not any(variant in raw for variant in variants):
+            continue
+        name = " ".join(
+            (normalized(str(title)), normalized(str(path)), normalized(str(symbols)))
+        )
+        covered = sum(
+            weight
+            for pattern, weight in zip(patterns, weights, strict=True)
+            if pattern.search(name)
+        )
+        if covered >= needed:
+            scored.append((-covered, position, int(chunk_id)))
+    scored.sort()
+    return [chunk_id for _, _, chunk_id in scored[:RESCUE_LIMIT]]
 
 
 def _fields(row: Candidate) -> dict[str, str]:
@@ -559,11 +826,17 @@ def _score(
     groups: Sequence[_Group],
     weights: Sequence[float],
     row: Candidate,
+    *,
+    scope_bonus: Mapping[str, int],
+    synonym_weight: float = 1.0,
+    explain: bool = False,
 ) -> Score:
     """Очки записи: фраза целиком, каждое слово с весом его редкости, бонусы пути и области.
 
     ``coverage`` — доля суммарного веса слов запроса, найденных в записи: главный ключ
-    порядка. ``missed`` называет слова запроса, которых в записи нет.
+    порядка. Слово, найденное только через синоним, даёт ``synonym_weight`` своего веса.
+    ``missed`` называет слова запроса, которых в записи нет. С ``explain`` в ответе
+    разбор очков: фраза, слова по полям и бонусы.
 
     Returns:
         Оценка фрагмента и покрытие запроса.
@@ -571,39 +844,83 @@ def _score(
     """
     score = 0.0
     matched_in: list[str] = []
+    phrase: dict[str, int] = {}
     for name, value in fields.items():
         if value == query:
-            score += _FIELD_WEIGHTS_PHRASE[name] * 2
-            matched_in.append(name)
+            points = _FIELD_WEIGHTS_PHRASE[name] * 2
         elif query in value:
-            score += _FIELD_WEIGHTS_PHRASE[name]
-            matched_in.append(name)
+            points = _FIELD_WEIGHTS_PHRASE[name]
+        else:
+            continue
+        score += points
+        matched_in.append(name)
+        phrase[name] = points
     missed: list[str] = []
     matched_weight = 0.0
+    words: dict[str, Any] = {}
     for group, weight in zip(groups, weights, strict=True):
-        pattern = _term_pattern(group.variants)
-        group_matched = False
+        literal = [v for v in group.variants if v not in group.synonyms]
+        word_pattern = _term_pattern(literal, exact=group.exact) if literal else None
+        synonym_pattern = _term_pattern(group.synonyms) if group.synonyms else None
+        found: dict[str, float] = {}
+        by_word = False
         for name, value in fields.items():
-            if pattern.search(value):
-                score += _FIELD_WEIGHTS_TERM[name] * (0.25 + weight)
-                matched_in.append(name)
-                group_matched = True
-        if group_matched:
-            matched_weight += weight
+            if word_pattern and word_pattern.search(value):
+                factor = 1.0
+                by_word = True
+            elif synonym_pattern and synonym_pattern.search(value) and synonym_weight:
+                factor = synonym_weight
+            else:
+                continue
+            term_points = _FIELD_WEIGHTS_TERM[name] * (0.25 + weight) * factor
+            score += term_points
+            matched_in.append(name)
+            found[name] = round(term_points, 1)
+        if found:
+            matched_weight += weight if by_word else weight * synonym_weight
+            words[group.word] = {
+                "via": "word" if by_word else "synonym",
+                "weight": round(weight, 2),
+                "fields": found,
+            }
         else:
             missed.append(group.word)
+    bonus: dict[str, int] = {}
     if normalize(PurePosixPath(str(row["path"])).stem) == query:
-        score += 300
+        bonus["file_name_is_query"] = 300
     if fields["title"].endswith(query):
-        score += 160
-    score += _SCOPE_BONUS.get(str(row["scope"]), 0)
+        bonus["title_ends_with_query"] = 160
+    if row["kind"] == "section" and _leads_with(fields["title"], query):
+        bonus["title_starts_with_query"] = 200
+    if scope_points := scope_bonus.get(str(row["scope"]), 0):
+        bonus["scope"] = scope_points
+    score += sum(bonus.values())
     total_weight = sum(weights) or 1.0
-    return {
+    result: Score = {
         "score": int(score),
         "missed": missed,
         "coverage": round(matched_weight / total_weight, 2),
         "matched_in": list(dict.fromkeys(matched_in)),
     }
+    if explain:
+        result["explain"] = {"phrase": phrase, "words": words, "bonus": bonus}
+    return result
+
+
+def _leads_with(title: str, query: str) -> bool:
+    """Заголовок начинается с запроса, перед которым может стоять одно слово-квалификатор.
+
+    ``public acl group …`` начинается с ``acl group``: так выглядит заголовок карточки
+    ``public.acl_group — Группа прав ACL``. Вызывающий проверяет, что запись — раздел
+    документа: у кода заголовок — полное имя, и метод класса ``Bar::run`` начинался бы с ``bar``.
+
+    Returns:
+        Заголовок (нормализованный) начинается с запроса.
+    """
+    if title.startswith(f"{query} ") or title == query:
+        return True
+    head, _, rest = title.partition(" ")
+    return bool(head) and (rest.startswith(f"{query} ") or rest == query)
 
 
 def name_matcher(
@@ -619,7 +936,7 @@ def name_matcher(
         Функция от короткого имени записи.
     """
     patterns = [
-        _term_pattern(group.variants)
+        _term_pattern(group.variants, exact=group.exact)
         for group in _groups(normalize(text), synonyms, text)
     ]
 
@@ -637,6 +954,86 @@ def is_code_like(token: str) -> bool:
     )
 
 
+def hyphen_names(text: str) -> list[str]:
+    """Дефисные имена из запроса: ``server-info``, ``node-exporter-audit``, ``nv88-de``.
+
+    >>> hyphen_names("server-info, снять сведения; что-то и e-mail")
+    ['server-info', 'e-mail']
+
+    Returns:
+        Имена в нижнем регистре без повторов, в порядке запроса.
+    """
+    found: list[str] = []
+    for token in text.split():
+        name = token.strip(".,;:!?()[]{}\"'`").lower()
+        if HYPHEN_NAME.fullmatch(name) and name not in found:
+            found.append(name)
+    return found
+
+
+def _name_bonus(row: Candidate, names: Sequence[str]) -> tuple[int, bool]:
+    """Бонус и признак точного совпадения дефисного имени с каталогом, файлом или заголовком.
+
+    В отличие от ``_identifier_bonus``, текст записи не смотрится: слово через дефис в прозе
+    («built-in», «real-time») встречается в сотнях документов и не называет ничего.
+
+    Returns:
+        Бонус и признак точного совпадения.
+    """
+    if not names:
+        return 0, False
+    parts = str(row["path"]).lower().split("/")
+    stem = PurePosixPath(parts[-1]).stem
+    title = str(row["title"]).lower()
+    bonus = 0
+    exact = False
+    for name in names:
+        if name in parts or name == stem:
+            bonus += 300
+            exact = True
+        elif re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", title):
+            bonus += 150
+            exact = True
+    return bonus, exact
+
+
+IDENTITY_BONUS = 400
+
+
+def _spoken(text: str) -> frozenset[str]:
+    """Слова запроса как их написал человек, в нижнем регистре и без знаков по краям."""
+    words = {token.strip(".,;:!?()[]{}\"'`").lower() for token in text.split()}
+    return frozenset(word for word in words | set(ip_addresses(text)) if word)
+
+
+def _identity_bonus(
+    row: Candidate, identity_fields: Sequence[Sequence[str]], spoken: frozenset[str]
+) -> int:
+    """Бонус карточке, чьё поле шапки (``ip``, ``host``) названо в запросе.
+
+    Группа из нескольких полей (``hypervisor`` и ``vmid``) совпадает, когда названы все её
+    значения: каждое по отдельности ничего не опознаёт.
+
+    Returns:
+        ``IDENTITY_BONUS`` или 0.
+    """
+    fields = row["fields"]
+    if not fields:
+        return 0
+    for group in identity_fields:
+        values = [fields.get(name, "").lower() for name in group]
+        if all(values) and all(value in spoken for value in values):
+            return IDENTITY_BONUS
+    return 0
+
+
+def _heads_title(title: str, identifier: str) -> bool:
+    """Заголовок раздела начинается с имени, возможно с квалификатором: ``public.acl_group — …``."""
+    return bool(
+        re.match(rf"(?:[\w$]+(?:\.|::|\\))*{re.escape(identifier)}(?![\w$])", title)
+    )
+
+
 def _identifier_bonus(row: Candidate, identifiers: Sequence[str]) -> tuple[int, bool]:
     """Бонус и признак точного вхождения имени из запроса в запись.
 
@@ -651,7 +1048,13 @@ def _identifier_bonus(row: Candidate, identifiers: Sequence[str]) -> tuple[int, 
     exact = False
     for identifier in identifiers:
         tail = re.split(r"\\|::|\.", identifier)[-1]
-        if str(row["title"]).endswith(identifier) or tail in row["symbols"]:
+        if (
+            str(row["title"]).endswith(identifier)
+            or tail in row["symbols"]
+            or (
+                row["kind"] == "section" and _heads_title(str(row["title"]), identifier)
+            )
+        ):
             bonus += 300
             exact = True
         elif identifier in str(row["title"]):
@@ -665,9 +1068,28 @@ def _identifier_bonus(row: Candidate, identifiers: Sequence[str]) -> tuple[int, 
     return bonus, exact
 
 
-def _term_pattern(variants: Sequence[str]) -> re.Pattern[str]:
+def ip_addresses(text: str) -> list[str]:
+    """Адреса IPv4 из запроса: октеты до 255, маска до 32.
+
+    >>> ip_addresses("хост 172.16.1.37 и сеть 10.0.0.0/8, не 999.1.1.1 и не 1.2.3")
+    ['172.16.1.37', '10.0.0.0/8']
+
+    Returns:
+        Адреса без повторов в порядке запроса.
+    """
+    found: list[str] = []
+    for match in IPV4.finditer(text):
+        address, _, prefix = match.group().partition("/")
+        octets = [int(part) for part in address.split(".")]
+        valid = max(octets) <= 255 and (not prefix or int(prefix) <= 32)
+        if valid and match.group() not in found:
+            found.append(match.group())
+    return found
+
+
+def _term_pattern(variants: Sequence[str], *, exact: bool = False) -> re.Pattern[str]:
     alternatives = [
-        re.escape(v) + ("" if len(v) >= PREFIX_MIN_LENGTH else r"(?= |$)")
+        re.escape(v) + ("" if len(v) >= PREFIX_MIN_LENGTH and not exact else r"(?= |$)")
         for v in variants
     ]
     return re.compile(r"(?:^| )(?:" + "|".join(alternatives) + ")")
@@ -680,6 +1102,17 @@ def _snippet(content: str, variants: Sequence[str]) -> str:
         if any(variant in normalized for variant in variants):
             return line.strip()[:240]
     return (lines[0].strip() if lines else "")[:240]
+
+
+def _checked(row: Candidate) -> str:
+    """Дата ``checked`` из шапки документа: по ней агент называет возраст факта.
+
+    Returns:
+        Дата для первого фрагмента документа с такой шапкой, иначе пустая строка.
+    """
+    if row["kind"] != "section" or row["start_line"] != 1:
+        return ""
+    return frontmatter(str(row["content"])).get("checked", "")
 
 
 def _public(result: SearchHit) -> dict[str, Any]:
@@ -702,6 +1135,10 @@ def _public(result: SearchHit) -> dict[str, Any]:
         public["scope"] = result["scope"]
     if result["generated"]:
         public["generated"] = True
+    if "checked" in result:
+        public["checked"] = result["checked"]
+    if "explain" in result:
+        public["explain"] = result["explain"]
     return public
 
 

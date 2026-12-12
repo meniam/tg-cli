@@ -8,13 +8,16 @@
 import re
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from atlas.model import Chunk, FileExtract, Language, Node, NodeKind
-from atlas.text import normalize
+from atlas.model import Chunk, EdgeKind, FileExtract, Language, Node, NodeKind, Ref
+from atlas.parse import markdown
+from atlas.text import frontmatter, normalize
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
+
+    from atlas.bindings import Binding
 
 CHUNK_LINES = 120
 # Вид записи раздела Markdown; документ это или правило агента, говорит область файла.
@@ -29,10 +32,17 @@ _ANCHOR_KINDS = frozenset(
         NodeKind.FUNCTION,
         NodeKind.METHOD,
         NodeKind.TYPE,
+        NodeKind.PLAY,
+        NodeKind.ROLE,
+        NodeKind.TASK,
+        NodeKind.HANDLER,
+        NodeKind.GROUP,
+        NodeKind.HOST,
+        NodeKind.VARIABLE,
     }
 )
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_FENCE = re.compile(r"^\s*(```|~~~)")
+# Поля шапки, которые называют документ: карточка хоста начинается с ``host: stat``.
+_TITLE_KEYS = ("title", "name", "host")
 _LINK = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
 
 
@@ -59,9 +69,12 @@ def code_chunks(extract: FileExtract, source: str) -> tuple[Chunk, ...]:
     anchors = [
         _Anchor(1, NodeKind.FILE, extract.path, (), file_node.id if file_node else None)
     ]
+    lines = source.splitlines()
     anchors.extend(
         _Anchor(
-            node.start_line,
+            _with_comment(lines, node.start_line)
+            if node.kind is NodeKind.VARIABLE
+            else node.start_line,
             node.kind,
             node.qualified_name,
             tuple(dict.fromkeys((node.name, node.qualified_name))),
@@ -72,31 +85,57 @@ def code_chunks(extract: FileExtract, source: str) -> tuple[Chunk, ...]:
             key=lambda n: (n.start_line, n.id),
         )
     )
-    return _chunks(extract.path, source.splitlines(), anchors, relations)
+    return _chunks(extract.path, lines, anchors, relations)
+
+
+def _with_comment(lines: Sequence[str], start: int) -> int:
+    """Первая строка комментария над переменной: он объясняет её и идёт в ту же запись.
+
+    Returns:
+        Номер первой строки подряд идущих комментариев над ``start`` или сам ``start``.
+    """
+    first = start
+    while first > 1 and lines[first - 2].lstrip().startswith("#"):
+        first -= 1
+    return first
 
 
 def markdown_extract(path: str, source: bytes) -> FileExtract:
-    """Файловый узел и записи поиска по заголовкам Markdown."""
+    """Файловый узел, ссылки между заметками и записи поиска по заголовкам Markdown.
+
+    Узел файла несёт в ``meta`` то, по чему разрешатель находит заметку и проверяет якорь:
+    ``aliases``, ``headings`` (ключи заголовков), ``blocks``, ``tags``.
+
+    Returns:
+        Узел файла, ссылки заметки (``links``), записи поиска и поля шапки.
+    """
     text = source.decode("utf-8", errors="replace")
     lines = text.splitlines()
+    found = markdown.scan(path, text)
     anchors = [_Anchor(1, SECTION, path, (), None)]
-    in_fence = False
-    for number, line in enumerate(lines, start=1):
-        if _FENCE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        match = _HEADING.match(line)
-        if match is not None and number > 1:
-            heading = match.group(2).strip()
+    fields = frontmatter(text)
+    for key in _TITLE_KEYS:
+        if title := fields.get(key):
+            anchors[0] = _Anchor(1, SECTION, title, (title,), None)
+            break
+    for number, heading in found.headings:
+        if number > 1:
             anchors.append(_Anchor(number, SECTION, heading, (heading,), None))
-        elif match is not None:
-            heading = match.group(2).strip()
+        else:
             anchors[0] = _Anchor(1, SECTION, heading, (heading,), None)
     relations = tuple(sorted(set(_LINK.findall(text))))
+    file_id = f"{NodeKind.FILE}:{path}:{path}"
+    meta: dict[str, Any] = {}
+    if found.aliases:
+        meta["aliases"] = list(found.aliases)
+    if found.tags:
+        meta["tags"] = list(found.tags)
+    if found.headings:
+        meta["headings"] = sorted({markdown.heading_key(h) for _, h in found.headings})
+    if found.blocks:
+        meta["blocks"] = list(found.blocks)
     node = Node(
-        id=f"{NodeKind.FILE}:{path}:{path}",
+        id=file_id,
         kind=NodeKind.FILE,
         name=PurePosixPath(path).name,
         qualified_name=path,
@@ -104,12 +143,56 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
         language=Language.MARKDOWN,
         start_line=1,
         end_line=max(len(lines), 1),
+        meta=meta,
     )
     chunks = tuple(
         replace(chunk, node_key=None)
-        for chunk in _chunks(path, lines, anchors, relations)
+        for chunk in _chunks(
+            path, lines, anchors, relations, search_lines=found.search_lines
+        )
     )
-    return FileExtract(path, Language.MARKDOWN, (node,), (), (), (), chunks)
+    if found.tags:
+        # WHY: ``query --where tags~план``: значение скалярное, теги через пробел, как слова.
+        fields["tags"] = " ".join(found.tags)
+    return FileExtract(
+        path,
+        Language.MARKDOWN,
+        (node,),
+        tuple(_refs(file_id, found)),
+        (),
+        (),
+        chunks,
+        fields=tuple(fields.items()),
+    )
+
+
+def _refs(source: str, found: markdown.Scan) -> Iterator[Ref]:
+    """Ссылки заметки: вики-ссылки и пути; якорь в самой заметке — только если он битый."""
+    own = {markdown.heading_key(h) for _, h in found.headings}
+    own_blocks = set(found.blocks)
+    for link in found.links:
+        if not link.target:
+            key = link.anchor.lower() if link.anchor.startswith("^") else None
+            if key is not None and key[1:] in own_blocks:
+                continue
+            if key is None and markdown.heading_key(link.anchor) in own:
+                continue
+        name = f"{link.target}#{link.anchor}" if link.anchor else link.target
+        context: Binding = {"wiki": link.wiki}
+        if link.anchor:
+            context["anchor"] = link.anchor
+        if link.alt:
+            context["alt"] = link.alt
+        if link.embed:
+            context["embed"] = True
+        yield Ref(
+            source,
+            name or f"#{link.anchor}",
+            EdgeKind.LINKS,
+            link.line,
+            link.col,
+            context,
+        )
 
 
 def _relations(file_node: Node | None) -> tuple[str, ...]:
@@ -129,6 +212,8 @@ def _chunks(
     lines: Sequence[str],
     anchors: Iterable[_Anchor],
     relations: tuple[str, ...],
+    *,
+    search_lines: Sequence[str] | None = None,
 ) -> tuple[Chunk, ...]:
     ordered = sorted(anchors, key=lambda anchor: anchor.line)
     total = max(len(lines), 1)
@@ -147,7 +232,12 @@ def _chunks(
         for chunk_start in range(start, end + 1, CHUNK_LINES):
             chunk_end = min(end, chunk_start + CHUNK_LINES - 1)
             content = "\n".join(lines[chunk_start - 1 : chunk_end])
-            search_content = normalize(content)
+            # WHY: скрытый комментарий виден в отрывке, но не ищется: поиск идёт по тексту без него.
+            search_content = normalize(
+                content
+                if search_lines is None
+                else "\n".join(search_lines[chunk_start - 1 : chunk_end])
+            )
             search_text = " ".join(
                 field
                 for field in (

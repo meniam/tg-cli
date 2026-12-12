@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS files (
     indexed_at INTEGER NOT NULL,
     parse_errors TEXT,                 -- JSON: частичный разбор не роняет сборку
     generated INTEGER NOT NULL DEFAULT 0, -- создан генератором: в выдаче ниже ручного кода
-    search_relations TEXT NOT NULL DEFAULT '' -- нормализованные use/import файла, ссылки Markdown
+    search_relations TEXT NOT NULL DEFAULT '', -- нормализованные use/import файла, ссылки Markdown
+    fields TEXT                        -- JSON: скалярные поля YAML-шапки Markdown, для query --where
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
