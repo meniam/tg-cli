@@ -55,6 +55,10 @@ func (s *updateStateStorage) SetState(ctx context.Context, userID int64, state u
 	if err := s.set(ctx, userStateKey(userID), raw); err != nil {
 		return err
 	}
+	_, found, err := s.kv.Get(ctx, channelIndexKey(userID))
+	if err != nil || found {
+		return err
+	}
 	return s.set(ctx, channelIndexKey(userID), json.RawMessage(`{}`))
 }
 

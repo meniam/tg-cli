@@ -210,6 +210,7 @@ func (d *daemon) startVoice(ctx context.Context) {
 		engine = newRealVoiceEngine(d.opts.VoiceTranscription.Home)
 	}
 	d.voice = newVoiceWorker(d, ctx, d.opts.VoiceTranscription, engine, nil)
+	d.voice.recoverQueue(ctx)
 	if d.opts.VoiceTranscription.Enabled {
 		d.voice.ensureStarted()
 	}
@@ -292,16 +293,19 @@ func (w *voiceWorker) loop(ctx context.Context) {
 // recover returns the jobs a stop or a crash cut off to the queue and prepares
 // an empty working directory.
 func (w *voiceWorker) recover(ctx context.Context) {
-	bg := context.WithoutCancel(ctx)
-	if _, err := w.d.store.RecoverRunningVoice(bg); err != nil {
-		w.d.log.Warn("voice queue recovery failed")
-	}
-	w.cleanTemp()
+	w.recoverQueue(ctx)
 	if err := os.MkdirAll(w.dir, 0o700); err != nil {
 		w.d.log.Warn("voice working directory could not be created")
 		return
 	}
 	_ = os.Chmod(w.dir, 0o700)
+}
+
+func (w *voiceWorker) recoverQueue(ctx context.Context) {
+	if _, err := w.d.store.RecoverRunningVoice(context.WithoutCancel(ctx)); err != nil {
+		w.d.log.Warn("voice queue recovery failed")
+	}
+	w.cleanTemp()
 }
 
 // shutdown leaves nothing behind: a job cut off by the stop goes back to the

@@ -263,8 +263,8 @@ func TestStateStorageUsesAccountKeysAndEnumeratesChannels(t *testing.T) {
 	if err := s.SetState(ctx, 42, updates.State{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := s.GetChannelPts(ctx, 42, 8); err != nil || found {
-		t.Errorf("reset channel: found=%v err=%v", found, err)
+	if pts, found, err := s.GetChannelPts(ctx, 42, 8); err != nil || !found || pts != 18 {
+		t.Errorf("preserve channel: pts=%d found=%v err=%v", pts, found, err)
 	}
 }
 

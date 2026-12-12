@@ -545,6 +545,7 @@ func (m *historySyncManager) runTask(task *historySyncTask) {
 			m.finish(task, rpc.HistorySyncFailed, rpc.CodeNotFound, rpc.ErrChatNotFound().Message)
 			return
 		}
+		requestedAt := time.Now().Unix()
 		page, err := client.HistoryPage(ctx, task.ref, offset)
 		if err != nil {
 			fail(err)
@@ -559,7 +560,7 @@ func (m *historySyncManager) runTask(task *historySyncTask) {
 			return
 		}
 		if gap {
-			state := gapPageState{gap: gap, offset: offset, loaded: loaded}
+			state := gapPageState{gap: gap, offset: offset, loaded: loaded, requestedAt: requestedAt}
 			done := m.passGapPage(ctx, task, page, &state)
 			gap, offset, loaded = state.gap, state.offset, state.loaded
 			if done {
@@ -587,7 +588,7 @@ func (m *historySyncManager) runTask(task *historySyncTask) {
 				fail(err)
 				return
 			}
-			progress, err := m.d.store.SaveHistoryPage(ctx, task.ChatID, messages, people, false, store.GapPass{})
+			progress, err := m.d.store.SaveHistoryPage(ctx, task.ChatID, messages, people, false, store.GapPass{RequestedAt: requestedAt})
 			if err != nil {
 				fail(err)
 				return
@@ -643,6 +644,7 @@ func (m *historySyncManager) runTask(task *historySyncTask) {
 type gapPageState struct {
 	gap            bool
 	offset, loaded int
+	requestedAt    int64
 }
 
 func (m *historySyncManager) passGapPage(ctx context.Context, task *historySyncTask, page rpc.HistoryPage, state *gapPageState) bool {
@@ -671,7 +673,7 @@ func (m *historySyncManager) passGapPage(ctx context.Context, task *historySyncT
 			depthMet = true
 		}
 	}
-	progress, err := m.d.store.SaveHistoryPage(ctx, task.ChatID, messages, people, page.Empty, store.GapPass{Active: true, Start: task.gapStart, Top: task.gapStart, Narrow: depthMet})
+	progress, err := m.d.store.SaveHistoryPage(ctx, task.ChatID, messages, people, page.Empty, store.GapPass{Active: true, Start: task.gapStart, Top: task.gapStart, Narrow: depthMet, RequestedAt: state.requestedAt})
 	if err != nil {
 		fail(err)
 		return true

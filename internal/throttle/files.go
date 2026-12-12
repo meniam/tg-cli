@@ -27,8 +27,37 @@ func (l *Limiter) fileRefund(now time.Time) {
 	l.fileBucket.last = now
 }
 
-func (l *Limiter) fileMayRun() bool {
-	return len(l.queue) == 0 || l.active >= l.cfg.Concurrency
+func (l *Limiter) fileMayRun(now time.Time) bool {
+	return !l.normalReadyLocked(now)
+}
+
+// normalReadyLocked gives normal requests priority unless their peer is waiting.
+func (l *Limiter) normalReadyLocked(now time.Time) bool {
+	if l.active >= l.cfg.Concurrency || now.Before(l.pausedUntil) {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, w := range l.queue {
+		if w.ctx.Err() != nil {
+			continue
+		}
+		if w.class == General {
+			return true
+		}
+		if seen[w.peer] {
+			continue
+		}
+		seen[w.peer] = true
+		b, rate, burst := l.peerBucket(w.class, w.peer)
+		tokens := refill(b, now, rate, burst)
+		if !w.reserved {
+			tokens -= float64(w.weight - 1)
+		}
+		if needed(tokens, rate) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Limiter) acquireFile(ctx context.Context, waited *Wait) (*Permit, error) {
@@ -43,7 +72,7 @@ func (l *Limiter) acquireFile(ctx context.Context, waited *Wait) (*Permit, error
 			return nil, err
 		}
 	}
-	if len(l.fileQueue) == 0 && l.fileMayRun() && l.fileActive < fileConcurrency && !now.Before(l.pausedUntil) && l.fileDelay(now) == 0 {
+	if len(l.fileQueue) == 0 && l.fileMayRun(now) && l.fileActive < fileConcurrency && !now.Before(l.pausedUntil) && l.fileDelay(now) == 0 {
 		l.fileConsume(now)
 		l.fileActive++
 		l.mu.Unlock()
@@ -127,7 +156,7 @@ func (l *Limiter) runFiles() {
 		if pause := l.pausedUntil.Sub(now); pause > delay {
 			delay = pause
 		}
-		if delay == 0 && l.fileActive < fileConcurrency && l.fileMayRun() {
+		if delay == 0 && l.fileActive < fileConcurrency && l.fileMayRun(now) {
 			l.fileConsume(now)
 			l.fileActive++
 			l.fileQueue = l.fileQueue[1:]
