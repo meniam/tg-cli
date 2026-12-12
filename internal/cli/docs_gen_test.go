@@ -155,3 +155,35 @@ func TestDocsGeneratedFormatting(t *testing.T) {
 		t.Errorf("empty flag table = %q", got)
 	}
 }
+
+func TestDocsDangerousCommandsMatchSchema(t *testing.T) {
+	a, root := annotatedApp()
+	raw, err := os.ReadFile(filepath.Join(docsRoot(t), "docs/cli/overview.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	start := strings.Index(text, "<!-- schema:dangerous -->")
+	end := strings.Index(text, "<!-- /schema:dangerous -->")
+	if start < 0 || end < start {
+		t.Fatal("missing dangerous commands block")
+	}
+	block := text[start:end]
+	var got []string
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(line, "- `tg ") && strings.HasSuffix(line, "`") {
+			got = append(got, strings.TrimSuffix(strings.TrimPrefix(line, "- `tg "), "`"))
+		}
+	}
+	var want []string
+	for _, cmd := range schemaDocFor(root, a.specs).Commands {
+		if cmd.Dangerous {
+			want = append(want, cmd.Path)
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("dangerous commands: got %v want %v", got, want)
+	}
+}
