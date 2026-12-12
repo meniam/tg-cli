@@ -62,7 +62,7 @@ func TestToChat(t *testing.T) {
 		{"user", &tg.PeerUser{UserID: 1}, rpc.Chat{ID: 1, Type: "user", Title: "Ann Lee", Username: "ann", Unread: 3}},
 		{"bot", &tg.PeerUser{UserID: 2}, rpc.Chat{ID: 2, Type: "bot", Title: "HelperBot", Username: "helper_bot", Unread: 3}},
 		{"user without name", &tg.PeerUser{UserID: 3}, rpc.Chat{ID: 3, Type: "user", Title: "only_username", Username: "only_username", Unread: 3}},
-		{"unknown user", &tg.PeerUser{UserID: 99}, rpc.Chat{ID: 99, Type: "user", Unread: 3}},
+		{"unknown user", &tg.PeerUser{UserID: 99}, rpc.Chat{ID: 99, Type: "user", Unread: 3, UsernameUnknown: true}},
 		{"group", &tg.PeerChat{ChatID: 7}, rpc.Chat{ID: -7, Type: "group", Title: "Family", Unread: 3}},
 		// A channel object carries the flags, so a dialog reads them; a basic group
 		// and a user have none, and their record says the flags are unknown.
@@ -86,6 +86,16 @@ func TestToChat(t *testing.T) {
 func TestToChatSkipsFolders(t *testing.T) {
 	if _, ok := toChat(dialogs.Elem{Dialog: &tg.DialogFolder{}, Entities: entities()}); ok {
 		t.Error("a dialog folder is not a chat")
+	}
+}
+
+func TestToChatMinimalUsernameUnknown(t *testing.T) {
+	e := peer.NewEntities(map[int64]*tg.User{1: {ID: 1, Min: true}}, nil, map[int64]*tg.Channel{2: {ID: 2, Min: true}})
+	for _, p := range []tg.PeerClass{&tg.PeerUser{UserID: 1}, &tg.PeerChannel{ChannelID: 2}} {
+		chat, ok := toChat(dialogs.Elem{Dialog: &tg.Dialog{Peer: p}, Entities: e})
+		if !ok || !chat.UsernameUnknown {
+			t.Fatalf("minimal entity username known: %+v", chat)
+		}
 	}
 }
 

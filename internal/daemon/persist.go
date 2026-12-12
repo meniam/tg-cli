@@ -44,7 +44,11 @@ func (d *daemon) saveChats(ctx context.Context, op string, chats []rpc.Chat, inc
 	stored := make([]store.Chat, 0, len(chats))
 	people := make([]store.Person, 0, len(chats))
 	for _, chat := range chats {
-		item := store.Chat{Raw: chat.Raw, ID: chat.ID, Type: chat.Type, Title: chat.Title, Username: optionalText(chat.Username),
+		username := optionalText(chat.Username)
+		if includeUnread && !chat.UsernameUnknown {
+			username = &chat.Username
+		}
+		item := store.Chat{Raw: chat.Raw, ID: chat.ID, Type: chat.Type, Title: chat.Title, Username: username,
 			Scam: chat.Scam, Fake: chat.Fake, Restricted: chat.Restricted, FlagsKnown: chat.FlagsKnown}
 		if includeUnread {
 			unread := int64(chat.Unread)
@@ -52,6 +56,7 @@ func (d *daemon) saveChats(ctx context.Context, op string, chats []rpc.Chat, inc
 		}
 		stored = append(stored, item)
 		if person, ok := chatPerson(chat); ok {
+			person.Username = username
 			people = append(people, person)
 		}
 	}

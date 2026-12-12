@@ -282,6 +282,8 @@ type Chat struct {
 	// A record that leaves them out must not clear what the database already
 	// knows: a move from a dialog, a peer or an event knows no flags.
 	FlagsKnown bool `json:"-"`
+	// UsernameUnknown marks a minimal or missing dialog entity.
+	UsernameUnknown bool `json:"-"`
 	// Raw carries the Telegram object as received; never encoded in responses.
 	Raw json.RawMessage `json:"-"`
 }
