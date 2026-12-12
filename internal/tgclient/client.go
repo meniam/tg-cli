@@ -2,6 +2,7 @@ package tgclient
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 // Config is what the client needs to connect.
 type Config struct {
+	Log     *slog.Logger
 	Network netconf.Settings
 	// AppID and AppHash identify the application, see https://my.telegram.org.
 	AppID   int
@@ -52,6 +54,7 @@ func deviceConfig(model string) telegram.DeviceConfig {
 
 // Client is a Telegram client for one account.
 type Client struct {
+	log               *gotdLogger
 	connection        *connectionState
 	appID             int
 	appHash           string
@@ -90,10 +93,11 @@ func NewWithNetwork(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{connection: connection, appID: cfg.AppID, appHash: cfg.AppHash, ready: make(chan struct{}), authReady: make(chan struct{}, 1), stateKV: cfg.StateKV, throttle: cfg.Throttle}
+	c := &Client{log: &gotdLogger{logger: cfg.Log}, connection: connection, appID: cfg.AppID, appHash: cfg.AppHash, ready: make(chan struct{}), authReady: make(chan struct{}, 1), stateKV: cfg.StateKV, throttle: cfg.Throttle}
 	c.transfers = newTransfers()
 	c.sessionStorage = &telegram.FileSessionStorage{Path: cfg.SessionPath}
 	options := telegram.Options{
+		Logger:                 c.log,
 		Resolver:               resolver,
 		FilePoolSize:           4,
 		OnConnectionStateEvent: c.connection.update,

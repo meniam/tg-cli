@@ -209,6 +209,7 @@ func (a *app) prepareDaemonSettings(ctx context.Context, cmd *cobra.Command, pat
 			return fail(exitcode.Failure, "invalid default client preset")
 		}
 	}
+	cfg.Log = opts.Log
 	opts.TelegramConfig = cfg
 	opts.SettingsOverrides = overrides
 	opts.WebCacheTTL, err = a.config.Web.TTL()

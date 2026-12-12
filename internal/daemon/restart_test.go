@@ -3,10 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tg-cli/internal/chatref"
@@ -439,4 +441,135 @@ func TestRestartCallerCancellationDoesNotAbortReplacement(t *testing.T) {
 	case <-time.After(audit05Timeout):
 		t.Fatal("replacement did not finish")
 	}
+}
+
+func TestSupervisorRecoversAndBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := &failedTCPClient{fakeTelegram: newFake()}
+		next := newFake()
+		var attempts atomic.Int32
+		var logs safeBuffer
+		gate := &telegramAdmission{client: first}
+		s := newClientSupervisor(ctx, gate, first, func(context.Context) (Telegram, error) {
+			if attempts.Add(1) == 1 {
+				return nil, errors.New("factory failure")
+			}
+			return next, nil
+		}, func(Telegram) {}, nil, nil, nil, time.Second, supervisorOptions{log: slog.New(slog.NewTextHandler(&logs, nil)), baseDelay: time.Second, maxDelay: 4 * time.Second})
+		synctest.Wait()
+		if attempts.Load() != 0 {
+			t.Fatal("restart before backoff")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts: %d", attempts.Load())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if attempts.Load() != 1 {
+			t.Fatal("second attempt too early")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if attempts.Load() != 2 || s.recoveryCount() != 1 {
+			t.Fatalf("attempts=%d recoveries=%d", attempts.Load(), s.recoveryCount())
+		}
+		s.mu.Lock()
+		failures := s.failures
+		s.mu.Unlock()
+		if failures != 0 {
+			t.Fatalf("failures after ready: %d", failures)
+		}
+		if text := logs.String(); !strings.Contains(text, "telegram client stopped") || !strings.Contains(text, "synthetic connection failure") || !strings.Contains(text, "telegram client restart") {
+			t.Fatalf("logs: %s", text)
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
+
+func TestSupervisorRecoveryStopsForAuthLossAndShutdown(t *testing.T) {
+	for _, reason := range []string{"auth", "shutdown"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				first := &failedTCPClient{fakeTelegram: newFake()}
+				var lost atomic.Bool
+				var calls atomic.Int32
+				gate := &telegramAdmission{client: first}
+				s := newClientSupervisor(ctx, gate, first, func(context.Context) (Telegram, error) { calls.Add(1); return newFake(), nil }, func(Telegram) {}, lost.Load, nil, nil, time.Second, supervisorOptions{baseDelay: time.Second, maxDelay: time.Second})
+				synctest.Wait()
+				// Scheduling twice must not start another recovery loop.
+				s.mu.Lock()
+				s.scheduleRecoveryLocked()
+				s.mu.Unlock()
+				if reason == "auth" {
+					lost.Store(true)
+				} else {
+					cancel()
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if calls.Load() != 0 {
+					t.Fatalf("restarts after %s: %d", reason, calls.Load())
+				}
+				cancel()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+func TestSupervisorOnlyOneRecoveryLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := &failedTCPClient{fakeTelegram: newFake()}
+		var calls atomic.Int32
+		s := newClientSupervisor(ctx, &telegramAdmission{client: first}, first, func(context.Context) (Telegram, error) { calls.Add(1); return newFake(), nil }, func(Telegram) {}, nil, nil, nil, time.Second, supervisorOptions{baseDelay: time.Second, maxDelay: time.Second})
+		synctest.Wait()
+		s.mu.Lock()
+		s.scheduleRecoveryLocked()
+		s.scheduleRecoveryLocked()
+		s.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 || s.recoveryCount() != 1 {
+			t.Fatalf("calls=%d recoveries=%d", calls.Load(), s.recoveryCount())
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
+
+func TestSupervisorRecoversFromConsecutiveExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := &failedTCPClient{fakeTelegram: newFake()}
+		var calls atomic.Int32
+		s := newClientSupervisor(ctx, &telegramAdmission{client: first}, first, func(context.Context) (Telegram, error) {
+			if calls.Add(1) == 1 {
+				return &failedTCPClient{fakeTelegram: newFake()}, nil
+			}
+			return newFake(), nil
+		}, func(Telegram) {}, nil, nil, nil, time.Second, supervisorOptions{baseDelay: time.Second, maxDelay: 2 * time.Second})
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("first replacement: %d", calls.Load())
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 2 || s.recoveryCount() != 2 {
+			t.Fatalf("calls=%d recoveries=%d", calls.Load(), s.recoveryCount())
+		}
+		cancel()
+		synctest.Wait()
+	})
 }

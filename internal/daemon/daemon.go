@@ -359,7 +359,7 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			d.logConnection(runCtx, client, observeConnection)
 		}
-		d.supervisor = newClientSupervisor(runCtx, &d.admission, opts.Telegram, factory, prepare, func() bool { return d.getAuthLost() != "" }, onFailure, func() { readyOnce.Do(func() { close(autoReady) }) }, 30*time.Second)
+		d.supervisor = newClientSupervisor(runCtx, &d.admission, opts.Telegram, factory, prepare, func() bool { return d.getAuthLost() != "" }, onFailure, func() { readyOnce.Do(func() { close(autoReady) }) }, 30*time.Second, supervisorOptions{log: d.log})
 		go func() {
 			defer close(switchDone)
 			for {
@@ -367,8 +367,11 @@ func Run(ctx context.Context, opts Options) error {
 				case <-runCtx.Done():
 					return
 				case <-switchRequests:
-					if err := d.supervisor.restart(runCtx); err != nil && runCtx.Err() == nil {
-						d.log.Warn("telegram transport switch failed")
+					err := d.supervisor.restart(runCtx)
+					if err != nil {
+						d.log.Warn("telegram transport switch restart", "err", err)
+					} else {
+						d.log.Info("telegram transport switch restart", "err", nil)
 					}
 				}
 			}
@@ -746,6 +749,9 @@ func (d *daemon) unavailableConnection() rpc.ConnectionInfo {
 		transport = "tcp"
 	}
 	info := rpc.ConnectionInfo{Transport: transport, Proxy: settings.Proxy.Redacted(), Connection: d.unavailableState()}
+	if d.supervisor != nil {
+		info.ClientRestarts = d.supervisor.recoveryCount()
+	}
 	if d.auto != nil && d.auto.hasSwitched() {
 		info.TransportSwitches = 1
 	}

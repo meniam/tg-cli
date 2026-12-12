@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/gotd/td/telegram/updates"
 )
@@ -51,10 +52,10 @@ func (s *updateStateStorage) SetState(ctx context.Context, userID int64, state u
 	if err != nil {
 		return err
 	}
-	if err := s.kv.Set(ctx, userStateKey(userID), raw); err != nil {
+	if err := s.set(ctx, userStateKey(userID), raw); err != nil {
 		return err
 	}
-	return s.kv.Set(ctx, channelIndexKey(userID), json.RawMessage(`{}`))
+	return s.set(ctx, channelIndexKey(userID), json.RawMessage(`{}`))
 }
 
 func (s *updateStateStorage) changeState(ctx context.Context, userID int64, change func(*updates.State)) error {
@@ -72,7 +73,7 @@ func (s *updateStateStorage) changeState(ctx context.Context, userID int64, chan
 	if err != nil {
 		return err
 	}
-	return s.kv.Set(ctx, userStateKey(userID), raw)
+	return s.set(ctx, userStateKey(userID), raw)
 }
 
 func (s *updateStateStorage) SetPts(ctx context.Context, userID int64, pts int) error {
@@ -136,7 +137,7 @@ func (s *updateStateStorage) SetChannelPts(ctx context.Context, userID, channelI
 	if err != nil {
 		return err
 	}
-	if err := s.kv.Set(ctx, channelStateKey(userID, channelID), raw); err != nil {
+	if err := s.set(ctx, channelStateKey(userID, channelID), raw); err != nil {
 		return err
 	}
 	channels[strconv.FormatInt(channelID, 10)] = pts
@@ -144,7 +145,7 @@ func (s *updateStateStorage) SetChannelPts(ctx context.Context, userID, channelI
 	if err != nil {
 		return err
 	}
-	return s.kv.Set(ctx, channelIndexKey(userID), raw)
+	return s.set(ctx, channelIndexKey(userID), raw)
 }
 
 func (s *updateStateStorage) ForEachChannels(ctx context.Context, userID int64, f func(context.Context, int64, int) error) error {
@@ -169,4 +170,22 @@ func (s *updateStateStorage) ForEachChannels(ctx context.Context, userID int64, 
 		}
 	}
 	return nil
+}
+
+// set retries SQLite BUSY errors only; the database already has a busy timeout.
+func (s *updateStateStorage) set(ctx context.Context, key string, value json.RawMessage) error {
+	for attempt := 0; ; attempt++ {
+		err := s.kv.Set(ctx, key, value)
+		var coded interface{ Code() int }
+		if err == nil || attempt == 2 || !errors.As(err, &coded) || coded.Code()&0xff != 5 {
+			return err
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

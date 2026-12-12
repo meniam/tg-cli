@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -370,15 +371,20 @@ func TestAudit04_EventPruningKeepsTheNewest(t *testing.T) {
 func TestEventStoreFailureProducesGap(t *testing.T) {
 	d, _, db, _ := accessTestDaemon(t)
 	d.hub = rpc.NewHub()
+	var journal bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&journal, nil))
 	sub := d.hub.Subscribe()
 	defer sub.Close()
 	var attempts int
 	d.addEvent = func(context.Context, store.Event) (int64, bool, error) {
 		attempts++
-		return 0, false, errors.New("secret event details")
+		return 0, false, errors.New("database is locked")
 	}
 	chat := int64(1)
 	d.handleEvent(testEvent(t, rpc.EventMessageNew, &chat, testMessage(1, chat, "secret"), "new:1:1"))
+	if !strings.Contains(journal.String(), "event storage failed") || !strings.Contains(journal.String(), "database is locked") || strings.Contains(journal.String(), "secret") {
+		t.Fatalf("unexpected storage log: %s", journal.String())
+	}
 	if attempts != eventSaveAttempts {
 		t.Fatalf("attempts = %d", attempts)
 	}

@@ -21,6 +21,9 @@ func (d *daemon) connectionOf(client Telegram) (rpc.ConnectionInfo, bool) {
 		return rpc.ConnectionInfo{}, false
 	}
 	info := reporter.Connection()
+	if d.supervisor != nil {
+		info.ClientRestarts = d.supervisor.recoveryCount()
+	}
 	if d.auto != nil && d.opts.TelegramConfig.Network.Transport == netconf.Auto {
 		info.Transport = string(netconf.Auto)
 		if d.auto.hasSwitched() {
