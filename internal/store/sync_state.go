@@ -264,6 +264,24 @@ type GapPass struct {
 
 // SaveCatchupPage stores messages and people without changing history coverage.
 func (db *DB) SaveCatchupPage(ctx context.Context, chatID int64, messages []Message, people []Person) error {
+	return db.saveCatchupPage(ctx, chatID, messages, people, nil)
+}
+
+// CatchupGap tracks the original gap and the last values written by this task.
+type CatchupGap struct {
+	OriginalFrom, OriginalTo *int
+	ExpectedFrom, ExpectedTo *int
+	GapTo                    int
+	AliveAt                  int64
+	Finished                 bool
+	Changed                  bool
+}
+
+func (db *DB) SaveCatchupPageWithGap(ctx context.Context, chatID int64, messages []Message, people []Person, gap *CatchupGap) error {
+	return db.saveCatchupPage(ctx, chatID, messages, people, gap)
+}
+
+func (db *DB) saveCatchupPage(ctx context.Context, chatID int64, messages []Message, people []Person, gap *CatchupGap) error {
 	if chatID == 0 {
 		return fmt.Errorf("history page chat id must be nonzero")
 	}
@@ -296,6 +314,50 @@ func (db *DB) SaveCatchupPage(ctx context.Context, chatID int64, messages []Mess
 		if err := upsertPeopleTx(ctx, tx, people, now); err != nil {
 			return err
 		}
+	}
+	if gap != nil {
+		var currentFrom, currentTo sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT gap_from,gap_to FROM sync_state WHERE chat_id=?`, chatID).Scan(&currentFrom, &currentTo)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read catchup gap: %w", err)
+		}
+		equal := func(v sql.NullInt64, p *int) bool {
+			return (p == nil && !v.Valid) || (p != nil && v.Valid && int64(*p) == v.Int64)
+		}
+		changed := gap.Changed || !equal(currentFrom, gap.ExpectedFrom) || !equal(currentTo, gap.ExpectedTo)
+		if gap.Finished && !changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET gap_from=?,gap_to=? WHERE chat_id=?`, gap.OriginalFrom, gap.OriginalTo, chatID); err != nil {
+				return fmt.Errorf("restore catchup gap: %w", err)
+			}
+		} else if gap.GapTo > 0 {
+			if !changed {
+				if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET gap_from=?,gap_to=? WHERE chat_id=?`, gap.OriginalFrom, gap.OriginalTo, chatID); err != nil {
+					return fmt.Errorf("reset catchup gap: %w", err)
+				}
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO sync_state(chat_id,gap_from,gap_to,complete)
+    VALUES(?,COALESCE((SELECT MAX(id) FROM messages WHERE chat_id=? AND id<? AND date<=?),0),?,0)
+    ON CONFLICT(chat_id) DO UPDATE SET
+    gap_from=CASE WHEN sync_state.gap_from IS NULL THEN excluded.gap_from ELSE MIN(sync_state.gap_from,excluded.gap_from) END,
+    gap_to=CASE WHEN sync_state.gap_to IS NULL THEN excluded.gap_to ELSE MAX(sync_state.gap_to,excluded.gap_to) END`, chatID, chatID, gap.GapTo, gap.AliveAt, gap.GapTo)
+			if err != nil {
+				return fmt.Errorf("mark catchup gap: %w", err)
+			}
+		}
+		err = tx.QueryRowContext(ctx, `SELECT gap_from,gap_to FROM sync_state WHERE chat_id=?`, chatID).Scan(&currentFrom, &currentTo)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read saved catchup gap: %w", err)
+		}
+		gap.ExpectedFrom, gap.ExpectedTo = nil, nil
+		if currentFrom.Valid {
+			n := int(currentFrom.Int64)
+			gap.ExpectedFrom = &n
+		}
+		if currentTo.Valid {
+			n := int(currentTo.Int64)
+			gap.ExpectedTo = &n
+		}
+		gap.Changed = changed
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit catchup page: %w", err)
