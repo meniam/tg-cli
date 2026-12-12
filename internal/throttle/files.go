@@ -37,6 +37,12 @@ func (l *Limiter) acquireFile(ctx context.Context, waited *Wait) (*Permit, error
 	}
 	l.mu.Lock()
 	now := l.clock.Now()
+	if !BackgroundFromContext(ctx) {
+		if err := l.backgroundFloodError(now); err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+	}
 	if len(l.fileQueue) == 0 && l.fileMayRun() && l.fileActive < fileConcurrency && !now.Before(l.pausedUntil) && l.fileDelay(now) == 0 {
 		l.fileConsume(now)
 		l.fileActive++
@@ -55,12 +61,17 @@ func (l *Limiter) acquireFile(ctx context.Context, waited *Wait) (*Permit, error
 	case <-w.ready:
 		waited.add(l.clock.Now().Sub(now))
 		if err := ctx.Err(); err != nil {
-			l.mu.Lock()
-			l.fileActive--
-			l.fileRefund(l.clock.Now())
-			l.signal()
-			l.mu.Unlock()
+			if w.granted {
+				l.mu.Lock()
+				l.fileActive--
+				l.fileRefund(l.clock.Now())
+				l.signal()
+				l.mu.Unlock()
+			}
 			return nil, err
+		}
+		if w.err != nil {
+			return nil, w.err
 		}
 		return &Permit{limiter: l, file: true}, nil
 	case <-ctx.Done():
@@ -86,6 +97,21 @@ func (l *Limiter) acquireFile(ctx context.Context, waited *Wait) (*Permit, error
 func (l *Limiter) runFiles() {
 	for {
 		l.mu.Lock()
+		now := l.clock.Now()
+		if err := l.backgroundFloodError(now); err != nil {
+			// The file lane mixes manual and background requests. Reject
+			// manual waiters even when a background part is ahead of them.
+			for i := 0; i < len(l.fileQueue); {
+				w := l.fileQueue[i]
+				if BackgroundFromContext(w.ctx) {
+					i++
+					continue
+				}
+				l.fileQueue = append(l.fileQueue[:i], l.fileQueue[i+1:]...)
+				w.err = err
+				close(w.ready)
+			}
+		}
 		if len(l.fileQueue) == 0 {
 			l.fileRunning = false
 			l.mu.Unlock()
@@ -97,7 +123,6 @@ func (l *Limiter) runFiles() {
 			l.mu.Unlock()
 			continue
 		}
-		now := l.clock.Now()
 		delay := l.fileDelay(now)
 		if pause := l.pausedUntil.Sub(now); pause > delay {
 			delay = pause

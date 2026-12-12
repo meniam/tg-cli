@@ -436,7 +436,7 @@ func voiceNetworkError(err error) bool {
 			// The client reports a broken connection as a Telegram error with a
 			// fixed message and the network error as its cause.
 			var ne net.Error
-			return errors.As(err, &ne) || strings.HasPrefix(re.Message, "telegram request failed:")
+			return errors.As(err, &ne) || strings.HasPrefix(re.Message, "telegram request failed:") || re.Message == "file part timed out"
 		}
 		return false
 	}

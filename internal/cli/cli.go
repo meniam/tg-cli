@@ -27,7 +27,7 @@ const mediaCallTimeout = 600 * time.Second
 const transcribeCallTimeout = 630 * time.Second
 
 func (a *app) callTimeout(method string) time.Duration {
-	if method == rpc.MethodMessageSendMedia || method == rpc.MethodMessageEditMedia {
+	if method == rpc.MethodMessageSendMedia || method == rpc.MethodMessageEditMedia || method == rpc.MethodMessageForward || method == rpc.MethodMessageScheduledSendNow {
 		return mediaCallTimeout
 	}
 	if method == rpc.MethodMessageTranscribe {

@@ -13,39 +13,71 @@ import (
 	"tg-cli/internal/throttle"
 )
 
+type transferContextKey struct{}
+
+func withTransfer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, transferContextKey{}, true)
+}
+
+func authorizationTransfer(limiter *throttle.Limiter) telegram.AuthTransferHandler {
+	return func(ctx context.Context, _ *telegram.Client, fn func(context.Context) error) error {
+		// gotd's import uses a pool without middleware. Reserve its account
+		// token here; the nested export still takes its own general token.
+		if err := limiter.WaitGate(ctx); err != nil {
+			return throttleAdmissionError(err)
+		}
+		err := fn(withTransfer(ctx))
+		if delay, ok := tgerr.AsFloodWait(err); ok {
+			limiter.Pause(delay)
+		}
+		return err
+	}
+}
+
+func throttleAdmissionError(err error) error {
+	var flood *throttle.FloodWaitError
+	if errors.As(err, &flood) {
+		return tgerr.New(420, "FLOOD_WAIT_"+strconv.FormatInt(flood.RetryAfterSeconds, 10))
+	}
+	return err
+}
+
 // classifyRequest selects the destination bucket without retaining request data.
-func classifyRequest(input bin.Encoder) (throttle.Class, string) {
+func classifyRequest(input bin.Encoder) (throttle.Class, string, int) {
+	var peer tg.InputPeerClass
+	weight := 1
 	switch request := input.(type) {
 	case *tg.UploadGetFileRequest, *tg.UploadGetCDNFileRequest, *tg.UploadSaveFilePartRequest, *tg.UploadSaveBigFilePartRequest, *tg.UploadGetFileHashesRequest:
-		return throttle.File, ""
+		return throttle.File, "", 1
 	case *tg.MessagesSendScheduledMessagesRequest:
 		if request != nil {
-			return classifyPeer(request.Peer)
+			peer, weight = request.Peer, len(request.ID)
 		}
 	case *tg.MessagesSendMessageRequest:
 		if request != nil {
-			return classifyPeer(request.Peer)
+			peer = request.Peer
 		}
 	case *tg.MessagesSendMediaRequest:
 		if request != nil {
-			return classifyPeer(request.Peer)
+			peer = request.Peer
 		}
 	case *tg.MessagesSendInlineBotResultRequest:
 		if request != nil {
-			return classifyPeer(request.Peer)
+			peer = request.Peer
 		}
 	case *tg.MessagesSendMultiMediaRequest:
 		if request != nil {
-			return classifyPeer(request.Peer)
+			peer, weight = request.Peer, len(request.MultiMedia)
 		}
 	case *tg.MessagesForwardMessagesRequest:
 		if request != nil {
-			return classifyPeer(request.ToPeer)
+			peer, weight = request.ToPeer, len(request.ID)
 		}
 	default:
-		return throttle.General, ""
+		return throttle.General, "", 1
 	}
-	return throttle.GroupSend, "unknown"
+	class, key := classifyPeer(peer)
+	return class, key, max(1, weight)
 }
 
 func classifyPeer(peer tg.InputPeerClass) (throttle.Class, string) {
@@ -113,8 +145,9 @@ func writeRequest(input bin.Encoder) bool {
 func throttleMiddleware(limiter *throttle.Limiter) telegram.Middleware {
 	return telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
 		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-			class, peer := classifyRequest(input)
+			class, peer, weight := classifyRequest(input)
 			_, isHistory := input.(*tg.MessagesGetHistoryRequest)
+			_, resolvePhone := input.(*tg.ContactsResolvePhoneRequest)
 			history := isHistory && historyPageFromContext(ctx)
 			_, smallPart := input.(*tg.UploadSaveFilePartRequest)
 			_, bigPart := input.(*tg.UploadSaveBigFilePartRequest)
@@ -122,17 +155,19 @@ func throttleMiddleware(limiter *throttle.Limiter) telegram.Middleware {
 			_, getCDN := input.(*tg.UploadGetCDNFileRequest)
 			uploadPart := smallPart || bigPart || getFile || getCDN
 			admissionCtx := ctx
-			if history || uploadPart {
+			if history {
 				admissionCtx = throttle.WithBackground(ctx)
 			}
 			invoke := func() error {
-				permit, err := limiter.Acquire(admissionCtx, class, peer, throttle.WaitFromContext(ctx))
+				var permit *throttle.Permit
+				var err error
+				if transfer, _ := ctx.Value(transferContextKey{}).(bool); transfer {
+					err = limiter.WaitGate(admissionCtx)
+				} else {
+					permit, err = limiter.Acquire(admissionCtx, class, peer, weight, throttle.WaitFromContext(ctx))
+				}
 				if err != nil {
-					var flood *throttle.FloodWaitError
-					if errors.As(err, &flood) {
-						return tgerr.New(420, "FLOOD_WAIT_"+strconv.FormatInt(flood.RetryAfterSeconds, 10))
-					}
-					return err
+					return throttleAdmissionError(err)
 				}
 				defer permit.Release()
 				err = next.Invoke(ctx, input, output)
@@ -158,7 +193,7 @@ func throttleMiddleware(limiter *throttle.Limiter) telegram.Middleware {
 			}
 			err := invoke()
 			delay, flood := tgerr.AsFloodWait(err)
-			if !flood || class != throttle.General || uploadPart || writeRequest(input) || limiter.FloodAutoWait() == 0 || delay > limiter.FloodAutoWait() {
+			if !flood || class != throttle.General || uploadPart || resolvePhone || writeRequest(input) || limiter.FloodAutoWait() == 0 || delay > limiter.FloodAutoWait() {
 				return err
 			}
 			return invoke()
