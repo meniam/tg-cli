@@ -148,6 +148,13 @@ func (d *daemon) persistMessages(ctx context.Context, op string, messages []rpc.
 		if err := d.store.UpsertMessages(ctx, stored); err != nil {
 			return err
 		}
+		chats := make(map[int64]struct{})
+		for _, message := range stored {
+			chats[message.ChatID] = struct{}{}
+		}
+		for chatID := range chats {
+			d.triggerSemanticIndex(chatID)
+		}
 	}
 	if len(people) > 0 {
 		return d.store.UpsertPeople(ctx, people)

@@ -73,6 +73,7 @@ func (d *daemon) enforceChatLimits(ctx context.Context) int {
 		removed, err := d.store.TrimChatMessages(ctx, entry.ChatID, entry.Limit)
 		total += removed
 		if removed > 0 {
+			d.triggerSemanticIndex(entry.ChatID)
 			if _, markErr := d.store.MarkHistoryLimitReached(ctx, entry.ChatID); markErr != nil && ctx.Err() == nil {
 				d.log.Warn("chat limit cleanup could not mark the chat loaded", "chat", entry.ChatID)
 			}
@@ -81,10 +82,6 @@ func (d *daemon) enforceChatLimits(ctx context.Context) int {
 		if err != nil && ctx.Err() == nil {
 			d.log.Warn("chat limit cleanup failed", "chat", entry.ChatID)
 		}
-	}
-	if total > 0 {
-		// The index drops the fragments of messages that are gone.
-		d.triggerSemanticIndex()
 	}
 	return total
 }

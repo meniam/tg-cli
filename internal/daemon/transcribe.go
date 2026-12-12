@@ -49,7 +49,7 @@ func (d *daemon) handleTranscription(v rpc.Transcription) {
 // asked for a run (a no-op while it is off).
 func (d *daemon) applyTranscriptionUpdate(ctx context.Context, t store.Transcription) {
 	if updated, err := d.store.UpdateTranscription(ctx, t); err == nil && updated {
-		d.triggerSemanticIndex()
+		d.triggerSemanticIndex(t.ChatID)
 	}
 }
 
@@ -129,7 +129,7 @@ func (d *daemon) messageTranscribeTelegram(ctx context.Context, p rpc.Transcribe
 				return nil, err
 			}
 			if !result.Pending {
-				d.triggerSemanticIndex()
+				d.triggerSemanticIndex(chat.ID)
 			}
 		}
 	} else if errors.Is(err, store.ErrNotFound) {
@@ -155,7 +155,7 @@ func (d *daemon) messageTranscribeTelegram(ctx context.Context, p rpc.Transcribe
 			return nil, err
 		}
 		if !result.Pending {
-			d.triggerSemanticIndex()
+			d.triggerSemanticIndex(chat.ID)
 		}
 	} else {
 		return nil, err
@@ -180,7 +180,7 @@ func (d *daemon) messageTranscribeTelegram(ctx context.Context, p rpc.Transcribe
 			}
 			if updated {
 				result.Text, result.Pending = u.Text, u.Pending
-				d.triggerSemanticIndex()
+				d.triggerSemanticIndex(chat.ID)
 			}
 		}
 		d.transcriptionMu.Unlock()

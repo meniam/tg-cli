@@ -327,7 +327,7 @@ func (w *voiceWorker) execute(ctx context.Context, run *voiceRun) voiceOutcome {
 	}); err != nil {
 		return voiceFailed("store")
 	}
-	d.triggerSemanticIndex()
+	d.triggerSemanticIndex(job.ChatID)
 	reason := ""
 	if text == "" {
 		reason = "no_speech"

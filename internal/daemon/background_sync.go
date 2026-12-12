@@ -221,15 +221,18 @@ func (s *backgroundSync) finish(result string) {
 		chat := *s.current
 		s.lastChat = &chat
 	}
+	if result != rpc.BackgroundSyncSkipped {
+		if s.current != nil {
+			s.d.triggerSemanticIndex(*s.current)
+		} else {
+			s.d.triggerSemanticIndex()
+		}
+	}
 	s.current = nil
 	s.lastRunAt = &unix
 	s.lastResult = result
 	s.nextRun = next
 	s.d.log.Info("background sync run ended", "result", result)
-	if result != rpc.BackgroundSyncSkipped {
-		// The run may have saved pages: the semantic index looks at them.
-		s.d.triggerSemanticIndex()
-	}
 }
 
 // runOnce is one run at now, inside the window. It returns the result for the

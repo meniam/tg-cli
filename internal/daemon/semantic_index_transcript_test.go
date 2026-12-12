@@ -55,6 +55,7 @@ func TestTranscriptEntersTheFragmentAndItsHash(t *testing.T) {
 	if err := f.db.PutTranscription(ctx, store.Transcription{ChatID: 1, MessageID: 4, TranscriptionID: 1, Text: first}); err != nil {
 		t.Fatal(err)
 	}
+	f.x.trigger(1)
 	st := f.run()
 	after := f.firstFragment()
 	if after.Chars != 480 || after.LastID != 4 {
@@ -74,6 +75,7 @@ func TestTranscriptEntersTheFragmentAndItsHash(t *testing.T) {
 	if err := f.db.PutTranscription(ctx, store.Transcription{ChatID: 1, MessageID: 4, TranscriptionID: 2, Text: second}); err != nil {
 		t.Fatal(err)
 	}
+	f.x.trigger(1)
 	st = f.run()
 	changed := f.firstFragment()
 	if changed.TextHash == after.TextHash || changed.Chars != 480 || st.Embedded != 1 {

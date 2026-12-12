@@ -20,6 +20,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -111,11 +113,13 @@ type Store struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	// mu guards groups. A group is immutable once built; a write drops the
-	// whole map. Loading happens under the exclusive lock so a write that
-	// commits during a load invalidates the result after it is stored.
-	mu     sync.RWMutex
-	groups map[modelKey]*group
+	// mu guards cached groups, in-flight loads and their generation. Published
+	// groups are immutable; database reads and new generations are built outside it.
+	mu         sync.RWMutex
+	groups     map[modelKey]*group
+	mutationMu sync.Mutex
+	loading    map[modelKey]*groupLoad
+	generation uint64
 }
 
 type modelKey struct {
@@ -288,6 +292,7 @@ func (s *Store) Close() error {
 func (s *Store) invalidate() {
 	s.mu.Lock()
 	s.groups = map[modelKey]*group{}
+	s.generation++
 	s.mu.Unlock()
 }
 
@@ -328,6 +333,8 @@ func (s *Store) Put(ctx context.Context, frags []Fragment) error {
 		rows[i] = prepared{meta: meta, blob: encodeVec(unit)}
 	}
 
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin put: %w", err)
@@ -367,18 +374,63 @@ ON CONFLICT (chat_id, first_id) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit put: %w", err)
 	}
-	s.invalidate()
+	s.updateGroups(rows, nil, nil)
 	return nil
 }
 
 // Delete removes one fragment. A missing fragment is not an error.
 func (s *Store) Delete(ctx context.Context, chatID, firstID int64) error {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	res, err := s.write.ExecContext(ctx, `DELETE FROM fragments WHERE chat_id = ? AND first_id = ?`, chatID, firstID)
 	if err != nil {
 		return fmt.Errorf("delete fragment: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n > 0 {
-		s.invalidate()
+		s.updateGroups(nil, map[Key]struct{}{{ChatID: chatID, FirstID: firstID}: {}}, nil)
+	}
+	return nil
+}
+
+// DeleteKeys removes the given fragment keys in one transaction.
+func (s *Store) DeleteKeys(ctx context.Context, keys []Key) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete keys: %w", err)
+	}
+	defer tx.Rollback()
+	var removed int64
+	for start := 0; start < len(keys); start += 500 {
+		chunk := keys[start:min(start+500, len(keys))]
+		args := make([]any, 0, len(chunk)*2)
+		for _, key := range chunk {
+			args = append(args, key.ChatID, key.FirstID)
+		}
+		query := `DELETE FROM fragments WHERE (chat_id, first_id) IN (` + strings.TrimSuffix(strings.Repeat("(?,?),", len(chunk)), ",") + `)`
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("delete keys: %w", err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count deleted keys: %w", err)
+		}
+		removed += n
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete keys: %w", err)
+	}
+	if removed != 0 {
+		deleted := make(map[Key]struct{}, len(keys))
+		for _, key := range keys {
+			deleted[key] = struct{}{}
+		}
+		s.updateGroups(nil, deleted, nil)
 	}
 	return nil
 }
@@ -388,6 +440,8 @@ func (s *Store) DeleteChats(ctx context.Context, chatIDs []int64) error {
 	if len(chatIDs) == 0 {
 		return nil
 	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin delete chats: %w", err)
@@ -411,16 +465,109 @@ func (s *Store) DeleteChats(ctx context.Context, chatIDs []int64) error {
 		return fmt.Errorf("commit delete chats: %w", err)
 	}
 	if removed > 0 {
-		s.invalidate()
+		chats := make(map[int64]struct{}, len(chatIDs))
+		for _, id := range chatIDs {
+			chats[id] = struct{}{}
+		}
+		s.updateGroups(nil, nil, chats)
 	}
 	return nil
+}
+
+// updateGroups publishes immutable generations for cached models after a commit.
+func (s *Store) updateGroups(rows []prepared, deleted map[Key]struct{}, chats map[int64]struct{}) {
+	changes := make(map[Key]prepared, len(rows))
+	for _, r := range rows {
+		changes[r.meta.Key()] = r
+	}
+	s.mu.Lock()
+	s.generation++
+	snapshot := make(map[modelKey]*group, len(s.groups))
+	for k, g := range s.groups {
+		snapshot[k] = g
+	}
+	s.mu.Unlock()
+	for key, old := range snapshot {
+		type item struct {
+			meta FragmentMeta
+			vec  []float32
+		}
+		items := make([]item, 0, len(old.metas)+len(rows))
+		changed := false
+		for i, m := range old.metas {
+			_, replace := changes[m.Key()]
+			_, remove := deleted[m.Key()]
+			_, dropChat := chats[m.ChatID]
+			if replace || remove || dropChat {
+				changed = true
+				continue
+			}
+			items = append(items, item{m, old.data[i*old.dim : (i+1)*old.dim]})
+		}
+		for _, r := range changes {
+			if r.meta.Model == key.model && r.meta.ModelDigest == key.digest {
+				changed = true
+				items = append(items, item{r.meta, decodeVec(nil, r.blob)})
+			}
+		}
+		if !changed {
+			continue
+		}
+		sort.Slice(items, func(i, j int) bool {
+			a, b := items[i].meta, items[j].meta
+			return a.ChatID < b.ChatID || a.ChatID == b.ChatID && a.FirstID < b.FirstID
+		})
+		next := &group{metas: make([]FragmentMeta, 0, len(items)), data: make([]float32, 0, len(items)*old.dim)}
+		for _, it := range items {
+			if next.dim == 0 {
+				next.dim = len(it.vec)
+			}
+			next.metas = append(next.metas, it.meta)
+			next.data = append(next.data, it.vec...)
+		}
+		s.mu.Lock()
+		if s.groups[key] == old {
+			s.groups[key] = next
+		}
+		s.mu.Unlock()
+	}
 }
 
 // List returns the metadata of every fragment, without vectors, ordered by
 // (chat_id, first_id). The indexer uses it to reconcile with the message store.
 func (s *Store) List(ctx context.Context) ([]FragmentMeta, error) {
+	return s.list(ctx, "", nil)
+}
+
+// ChatIDs returns the chats with stored fragments, in ascending order.
+func (s *Store) ChatIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT DISTINCT chat_id FROM fragments ORDER BY chat_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list fragment chats: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan fragment chat: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list fragment chats: %w", err)
+	}
+	return ids, nil
+}
+
+// ListChat returns the metadata of one chat, ordered by fragment key.
+func (s *Store) ListChat(ctx context.Context, chatID int64) ([]FragmentMeta, error) {
+	return s.list(ctx, " WHERE chat_id = ?", []any{chatID})
+}
+
+func (s *Store) list(ctx context.Context, where string, args []any) ([]FragmentMeta, error) {
 	rows, err := s.read.QueryContext(ctx, `SELECT chat_id, topic_id, first_id, last_id, starts_at, ends_at,
-chars, text_hash, model, model_digest, dim, embedded_at FROM fragments ORDER BY chat_id, first_id`)
+chars, text_hash, model, model_digest, dim, embedded_at FROM fragments`+where+` ORDER BY chat_id, first_id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list fragments: %w", err)
 	}

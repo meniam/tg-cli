@@ -198,6 +198,9 @@ func (d *daemon) handleEvent(event rpc.Event) {
 			}) {
 				return
 			}
+			if len(chats) > 0 {
+				d.triggerSemanticIndex(chats...)
+			}
 		}
 	}
 	if !inserted {
