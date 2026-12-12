@@ -50,6 +50,16 @@ func exitCodeTable(root *cobra.Command, specs map[*cobra.Command]commandSpec) st
 	return "| Code | Name | Meaning |\n| --- | --- | --- |\n" + strings.Join(rows, "\n")
 }
 
+func dangerousCommands(root *cobra.Command, specs map[*cobra.Command]commandSpec) string {
+	var lines []string
+	for _, cmd := range schemaDocFor(root, specs).Commands {
+		if cmd.Dangerous {
+			lines = append(lines, "- `tg "+cmd.Path+"`")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func generatedBlock(content, open, close, table string) (string, error) {
 	start := strings.Index(content, open)
 	if start < 0 {
@@ -94,6 +104,7 @@ func TestDocsGenerated(t *testing.T) {
 	blocks["docs/cli/overview.md"] = append(blocks["docs/cli/overview.md"],
 		block{"global flags", "<!-- schema:global-flags -->", "<!-- /schema:global-flags -->", flagTable(root.PersistentFlags())},
 		block{"exit codes", "<!-- schema:exit-codes -->", "<!-- /schema:exit-codes -->", exitCodeTable(root, a.specs)},
+		block{"dangerous commands", "<!-- schema:dangerous -->", "<!-- /schema:dangerous -->", dangerousCommands(root, a.specs)},
 	)
 	var files []string
 	for file := range blocks {

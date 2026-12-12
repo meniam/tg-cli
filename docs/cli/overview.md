@@ -301,7 +301,27 @@ Every command in `tg schema` has a safety class (`safety`) and a `dangerous` mar
 
 The `voice` and `chat voice` commands change only the local queue, the chat marks and the engine files, and call no Telegram method; Of them `voice install` is the only one that opens a network connection itself (to `github.com`), and it does so in the CLI process. `message transcribe` keeps the class `read`: it never changes the account, it only fills the local database with a text. Its default path makes no Telegram request except the download of the file, and only `--telegram` asks Telegram to transcribe.
 
-Four commands are `dangerous`: `message edit`, `message delete`, `note delete` and `chat limit set`. A deleted note or message cannot be restored, an edit overwrites the text, and `chat limit set` makes the Daemon delete the oldest saved messages of a chat for good. They need `--yes` (for `note delete`, only to delete all notes of an author; for `chat limit set`, only when the chat holds more messages than the limit, and the Daemon refuses without it), and without `--yes` and without `--dry-run` they exit with code 2 and never call the Daemon. The other write commands are not dangerous, because the chat is already allowed by the `write` list of the legacy access file.
+Commands marked `dangerous: true` in `tg schema` can lose data or change the account beyond an ordinary write. Examples include `message delete`, `note delete` and `chat limit set`. The complete list is generated from the schema:
+
+<!-- schema:dangerous -->
+- `tg account privacy set`
+- `tg account terminate`
+- `tg chat auto-delete`
+- `tg chat ban`
+- `tg chat kick`
+- `tg chat leave`
+- `tg chat limit set`
+- `tg contact delete`
+- `tg folder delete`
+- `tg message delete`
+- `tg message edit`
+- `tg message edit-media`
+- `tg message press`
+- `tg note delete`
+- `tg session export`
+- `tg session import`
+- `tg settings token reset`
+<!-- /schema:dangerous -->
 
 An agent should run `account_write` and `dangerous` commands only on an explicit request of the user, and run `--dry-run` first where the command has it. Every message write command, `chat mark-read` and `message react|pin|unpin|poll` have `--dry-run`: it runs every check of the Daemon, including the write permission, and changes nothing.
 
