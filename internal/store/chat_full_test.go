@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -175,5 +176,57 @@ func TestFullSyncProgress(t *testing.T) {
 	}
 	if blocked.Total != 2 {
 		t.Fatalf("progress with a filter = %+v", blocked)
+	}
+}
+
+func TestChatFullUpdatesSearch(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	old, fresh := "oldkeyword", "newkeyword"
+	if err := db.UpsertChats(ctx, []Chat{{ID: -42, Type: "group", Title: "General", About: &old}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveChatFull(ctx, -42, ChatFull{About: &fresh}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{{fresh, 1}, {old, 0}} {
+		hits, err := db.Search(ctx, SearchOptions{Query: tc.query, Scopes: []string{"chats"}})
+		if err != nil || len(hits) != tc.want {
+			t.Errorf("%s: hits=%v err=%v", tc.query, hits, err)
+		}
+	}
+}
+
+func TestOpenBackfillsChatSearchText(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	old, fresh := "oldkeyword", "newkeyword"
+	if err := db.UpsertChats(ctx, []Chat{{ID: -42, Type: "group", Title: "General", About: &old}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.write.Exec(`UPDATE chats SET about=? WHERE id=-42`, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.write.Exec(`DELETE FROM meta WHERE key='chat_search_text_version'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	hits, err := db.Search(ctx, SearchOptions{Query: fresh, Scopes: []string{"chats"}})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("hits=%v err=%v", hits, err)
 	}
 }
