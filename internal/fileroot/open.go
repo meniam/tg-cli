@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const MaxFileSize int64 = 100 << 20
@@ -23,7 +24,9 @@ var (
 // Open returns one opened file and its size. The caller owns the descriptor.
 // No candidate path is inspected before lexical membership is established.
 func Open(roots []string, path string, maxSize int64) (*os.File, int64, error) {
-	return open(roots, path, maxSize, os.Open)
+	return open(roots, path, maxSize, func(path string) (*os.File, error) {
+		return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	})
 }
 
 func open(roots []string, path string, maxSize int64, openFile func(string) (*os.File, error)) (*os.File, int64, error) {
@@ -78,6 +81,10 @@ func open(roots []string, path string, maxSize int64, openFile func(string) (*os
 			return nil, 0, ErrNotRegular
 		}
 		info, statErr := file.Stat()
+		if statErr == nil && !info.Mode().IsRegular() {
+			_ = file.Close()
+			return nil, 0, ErrNotRegular
+		}
 		after, pathStatErr := os.Stat(path)
 		currentPath, resolveErr := filepath.EvalSymlinks(path)
 		if statErr != nil || pathStatErr != nil || resolveErr != nil || !within(resolvedRoot, currentPath) ||
@@ -92,6 +99,10 @@ func open(roots []string, path string, maxSize int64, openFile func(string) (*os
 		if info.Size() > maxSize {
 			_ = file.Close()
 			return nil, 0, ErrTooLarge
+		}
+		if err := syscall.SetNonblock(int(file.Fd()), false); err != nil {
+			_ = file.Close()
+			return nil, 0, err
 		}
 		return file, info.Size(), nil
 	}
