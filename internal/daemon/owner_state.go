@@ -340,7 +340,13 @@ func (d *daemon) folderOrder(ctx context.Context, raw json.RawMessage) (any, err
 	if !d.policy().DialogsAllowed() {
 		return nil, rpc.NewError(rpc.CodeWriteDisabled, "folder management requires access.dialogs")
 	}
-	if err := d.telegram(ctx).OrderFolders(ctx, p.IDs, p.DryRun); err != nil {
+	release, err := d.lockAccess(dialogsCheck())
+	if err != nil {
+		return nil, err
+	}
+	err = d.telegram(ctx).OrderFolders(ctx, p.IDs, p.DryRun)
+	release()
+	if err != nil {
 		return nil, err
 	}
 	if !p.DryRun {
@@ -451,6 +457,13 @@ func (d *daemon) folderWrite(ctx context.Context, raw json.RawMessage, action st
 	if !d.policy().DialogsAllowed() {
 		return nil, rpc.NewError(rpc.CodeWriteDisabled, "folder management requires access.dialogs")
 	}
+	var folderIDs []int64
+	for _, list := range [][]string{p.Include, p.Add, p.Remove, p.Exclude, p.Unexclude, p.Pin, p.Unpin} {
+		for _, value := range list {
+			id, _ := strconv.ParseInt(value, 10, 64)
+			folderIDs = append(folderIDs, id)
+		}
+	}
 	if action == "delete" && !p.DryRun {
 		self, err := d.telegram(ctx).Self(ctx)
 		if err != nil {
@@ -463,7 +476,12 @@ func (d *daemon) folderWrite(ctx context.Context, raw json.RawMessage, action st
 		if err = d.accountJournal(record); err != nil {
 			return nil, err
 		}
+		release, err := d.lockAccess(dialogReadCheck(folderIDs...))
+		if err != nil {
+			return nil, err
+		}
 		out, err := d.telegram(ctx).WriteFolder(ctx, p, action)
+		release()
 		record["time"] = time.Now().UTC().Format(time.RFC3339)
 		record["phase"] = "result"
 		record["outcome"] = "success"
@@ -481,7 +499,12 @@ func (d *daemon) folderWrite(ctx context.Context, raw json.RawMessage, action st
 		}
 		return rpc.FolderDeleteResult{ID: out.ID, Deleted: true}, nil
 	}
+	release, err := d.lockAccess(dialogReadCheck(folderIDs...))
+	if err != nil {
+		return nil, err
+	}
 	out, err := d.telegram(ctx).WriteFolder(ctx, p, action)
+	release()
 	if err != nil {
 		return nil, err
 	}

@@ -410,7 +410,12 @@ func (d *daemon) messageReact(ctx context.Context, raw json.RawMessage) (any, er
 	if p.DryRun {
 		return rpc.ReactResult{ChatID: id, ID: p.ID, Emoji: p.Emoji, Removed: p.Remove, DryRun: true, Action: "react", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).React(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +438,12 @@ func (d *daemon) messagePin(ctx context.Context, raw json.RawMessage) (any, erro
 	if p.DryRun {
 		return rpc.PinResult{ChatID: id, ID: p.ID, Pinned: true, DryRun: true, Action: "pin", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).Pin(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +467,12 @@ func (d *daemon) messageUnpin(ctx context.Context, raw json.RawMessage) (any, er
 	if p.DryRun {
 		return rpc.PinResult{ChatID: id, ID: p.ID, Pinned: false, DryRun: true, Action: "unpin", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).Unpin(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}

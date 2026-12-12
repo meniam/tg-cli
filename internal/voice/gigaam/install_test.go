@@ -172,6 +172,9 @@ func rootNames(t *testing.T, root string) []string {
 	}
 	var names []string
 	for _, e := range entries {
+		if e.Name() == ".install.lock" {
+			continue
+		}
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)

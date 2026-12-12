@@ -59,7 +59,17 @@ func (d *daemon) messageDownload(ctx context.Context, raw json.RawMessage) (any,
 	tg := d.telegram(ctx)
 	res := rpc.DownloadResult{ChatID: chat.ID, Files: []rpc.DownloadedFile{}, DryRun: p.DryRun}
 	var total int64
+	var accessErr error
 	gotID, failures, err := tg.Download(ctx, chatref.Ref{Kind: chatref.ID, ID: chat.ID}, p.IDs, func(f rpc.DownloadedFile, fetch func(io.Writer) error) error {
+		if accessErr != nil {
+			return accessErr
+		}
+		release, e := d.lockAccess(downloadCheck(chat.ID, p.Output))
+		if e != nil {
+			accessErr = e
+			return e
+		}
+		release()
 		if f.Size < 0 || f.Size > fileroot.MaxFileSize {
 			return rpc.NewError(rpc.CodeInvalidParams, "file exceeds 100 MiB")
 		}
@@ -73,7 +83,13 @@ func (d *daemon) messageDownload(ctx context.Context, raw json.RawMessage) (any,
 		name := fmt.Sprintf("%d_%d.%s", chat.ID, f.MessageID, ext)
 		f.Path = dir.Path(name)
 		if !p.DryRun {
-			sum, e := dir.WriteParallel(ctx, name, min(fileroot.MaxFileSize, 500*1024*1024-total), f.Size, fetch)
+			sum, e := dir.WriteParallel(ctx, name, min(fileroot.MaxFileSize, 500*1024*1024-total), f.Size, fetch, func() (func(), error) {
+				release, err := d.lockAccess(downloadCheck(chat.ID, p.Output))
+				if err != nil {
+					accessErr = err
+				}
+				return release, err
+			})
 			if e != nil {
 				if errors.Is(e, fileroot.ErrDownloadSize) {
 					return rpc.NewError(rpc.CodeTelegram, "downloaded size does not match")
@@ -90,9 +106,17 @@ func (d *daemon) messageDownload(ctx context.Context, raw json.RawMessage) (any,
 		res.Files = append(res.Files, f)
 		return nil
 	})
+	if accessErr != nil {
+		return nil, accessErr
+	}
 	if err != nil {
 		return nil, err
 	}
+	release, err := d.lockAccess(downloadCheck(chat.ID, p.Output))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if gotID != chat.ID {
 		return nil, rpc.ErrChatNotFound()
 	}

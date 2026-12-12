@@ -283,7 +283,12 @@ func (d *daemon) chatMarkRead(ctx context.Context, raw json.RawMessage) (any, er
 	if p.DryRun {
 		return rpc.MarkReadResult{ChatID: id, DryRun: true}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	result, err := d.telegram(ctx).MarkRead(ctx, ref)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}

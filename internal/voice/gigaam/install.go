@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -76,6 +77,18 @@ func Install(ctx context.Context, opts Options) error {
 	if err := os.Chmod(root, 0o700); err != nil {
 		return fmt.Errorf("gigaam: chmod %s: %w", root, err)
 	}
+	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("gigaam: open install lock: %w", err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return errors.New("another voice install is running")
+		}
+		return fmt.Errorf("gigaam: lock install: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	cleanStale(root)
 
 	for _, a := range artifacts {

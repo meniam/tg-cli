@@ -79,3 +79,26 @@ func downloadCheck(chatID int64, dir string) func(access.Policy) error {
 		return nil
 	}
 }
+
+func profileCheck(ids ...int64) func(access.Policy) error {
+	return func(policy access.Policy) error {
+		if !policy.ProfileAllowed() {
+			return &rpc.Error{Code: rpc.CodeWriteDisabled, Message: "profile changes require access.profile", Data: map[string]any{"list": "profile"}}
+		}
+		return readCheck(ids...)(policy)
+	}
+}
+func createCheck(policy access.Policy) error {
+	if !policy.CreateAllowed() {
+		return &rpc.Error{Code: rpc.CodeWriteDisabled, Message: "creating chats requires access.create", Data: map[string]any{"list": "create"}}
+	}
+	return nil
+}
+func dialogReadCheck(ids ...int64) func(access.Policy) error {
+	return func(policy access.Policy) error {
+		if err := readCheck(ids...)(policy); err != nil {
+			return err
+		}
+		return dialogsCheck()(policy)
+	}
+}

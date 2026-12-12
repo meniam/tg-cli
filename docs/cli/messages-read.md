@@ -726,3 +726,5 @@ size mismatch removes the temporary file and is reported as a Telegram error.
 
 `FLOOD_WAIT` pauses the account-wide throttle. For a part, a wait no longer than
 `behavior.flood_autowait` is waited out and the part is retried. For a longer wait, a call with no successful files returns the first error (code 6 if that error is `flood_wait`); a partial success returns code 1 and lists the failed item in `errors`. `--dry-run` makes no part request.
+
+If access to the chat or output directory is revoked during download, the call fails and removes the current temporary file. Files already published remain.
