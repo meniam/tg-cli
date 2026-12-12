@@ -86,8 +86,8 @@ func (db *DB) ListVoiceJobs(ctx context.Context, q VoiceListQuery) ([]VoiceListE
 	query.WriteString(condition)
 	args = append(args, filterArgs...)
 	if q.After != nil {
-		query.WriteString(` AND (q.enqueued_at<? OR (q.enqueued_at=? AND q.rowid<?))`)
-		args = append(args, q.After.EnqueuedAt, q.After.EnqueuedAt, q.After.RowID)
+		query.WriteString(` AND (q.enqueued_at,q.rowid)<(?,?)`)
+		args = append(args, q.After.EnqueuedAt, q.After.RowID)
 	}
 	query.WriteString(` ORDER BY q.enqueued_at DESC,q.rowid DESC LIMIT ?`)
 	args = append(args, q.Limit+1)

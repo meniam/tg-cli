@@ -452,6 +452,12 @@ func (m *historySyncManager) run() {
 		} else {
 			m.runTask(task)
 		}
+		m.mu.Lock()
+		optimize := task.State == rpc.HistorySyncDone && task.Loaded > 10000
+		m.mu.Unlock()
+		if optimize {
+			m.d.optimizeDatabases(m.ctx)
+		}
 		task.cancel()
 		m.mu.Lock()
 		m.current = nil

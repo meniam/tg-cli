@@ -100,8 +100,8 @@ func TestChatsStateMigrationFromSeven(t *testing.T) {
 	if count := schemaCount(t, db.read, `SELECT count(*) FROM pragma_index_list('messages') WHERE name='messages_chat_out_idx' AND partial=1`); count != 1 {
 		t.Errorf("the partial index is missing: %d", count)
 	}
-	if count := schemaCount(t, db.read, `SELECT count(*) FROM pragma_index_list('messages') WHERE name='messages_chat_date_idx'`); count != 1 {
-		t.Errorf("the old index is gone: %d", count)
+	if count := schemaCount(t, db.read, `SELECT count(*) FROM pragma_index_list('messages') WHERE name='messages_chat_date_id_idx'`); count != 1 {
+		t.Errorf("the chronology index is missing: %d", count)
 	}
 	var integrity string
 	if err := db.read.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {

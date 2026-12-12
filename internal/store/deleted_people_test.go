@@ -5,8 +5,33 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestDeletedPeopleMarkedOncePerPage(t *testing.T) {
+	db := openTestDB(t)
+	rows, err := db.read.Query(`EXPLAIN QUERY PLAN UPDATE messages SET sender_deleted=1 WHERE sender_id IN (?,?) AND sender_deleted=0`, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var usesIndex bool
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		usesIndex = usesIndex || strings.Contains(detail, "messages_sender_unmarked_idx")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !usesIndex {
+		t.Fatal("deleted sender update does not use messages_sender_unmarked_idx")
+	}
+}
 
 // The migration takes the deleted flag from the object Telegram sent and marks
 // the stored messages of those people; a living or unknown person is left alone.

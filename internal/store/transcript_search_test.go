@@ -353,6 +353,9 @@ func TestTranscriptBackfillOnOpen(t *testing.T) {
 	if _, err := db.write.ExecContext(ctx, `INSERT INTO transcriptions(chat_id,message_id,transcription_id,text,pending,updated_at) VALUES(1,40,5,'Старый голосовой про доставку',0,1)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.write.ExecContext(ctx, `DELETE FROM meta WHERE key='transcript_backfill_version'`); err != nil {
+		t.Fatal(err)
+	}
 	if exact, _ := wordLegIDs(t, db, "доставку", ChatFilter{}); len(exact) != 0 {
 		t.Fatalf("precondition: found before the backfill: %v", exact)
 	}

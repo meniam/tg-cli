@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -202,14 +203,26 @@ func (db *DB) ResetSyncState(ctx context.Context, chatID int64) error {
 // messages gives zero and zero. The history load uses it to decide whether a
 // depth limit is met.
 func (db *DB) MessageBounds(ctx context.Context, chatID int64) (count int, oldest int64, err error) {
-	var min sql.NullInt64
-	err = db.read.QueryRowContext(ctx,
-		`SELECT count(*), min(date) FROM messages WHERE chat_id=? AND deleted_at IS NULL`, chatID).Scan(&count, &min)
+	tx, err := db.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin message bounds %d: %w", chatID, err)
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx,
+		`SELECT count(*) FROM messages INDEXED BY messages_chat_out_idx WHERE chat_id=? AND deleted_at IS NULL`, chatID).Scan(&count)
 	if err != nil {
 		return 0, 0, fmt.Errorf("read message bounds %d: %w", chatID, err)
 	}
-	if min.Valid {
-		oldest = min.Int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT date FROM messages WHERE chat_id=? AND deleted_at IS NULL ORDER BY date, id LIMIT 1`, chatID).Scan(&oldest)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("read message bounds %d: %w", chatID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit message bounds %d: %w", chatID, err)
 	}
 	return count, oldest, nil
 }

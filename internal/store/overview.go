@@ -66,18 +66,22 @@ func (db *DB) ChatsOverview(ctx context.Context, filter ChatFilter, limit int, c
 	if limit > maxOverviewLimit {
 		limit = maxOverviewLimit
 	}
-	cond, args := filter.condition("chat_id", false)
-	query := `SELECT chat_id, type, title, username, created_at, muted, mute_until, archived, pinned,
+	cond, args := filter.condition("c.id", false)
+	query := `WITH page AS MATERIALIZED (
+	SELECT c.id AS chat_id, (SELECT m.date FROM messages m WHERE m.chat_id=c.id AND m.deleted_at IS NULL ORDER BY m.date DESC,m.id DESC LIMIT 1) AS last_date
+	FROM chats c WHERE (? = '' OR c.type = ?)` + cond + `
+	ORDER BY last_date DESC,c.id LIMIT ?
+	)
+	SELECT chats_state.chat_id, type, title, username, created_at, muted, mute_until, archived, pinned,
 	       unread, unread_mentions, unread_mark, state_synced_at,
-	       messages, my_messages,
+	       (SELECT COUNT(*) FROM messages m INDEXED BY messages_chat_out_idx WHERE m.chat_id=chats_state.chat_id AND m.deleted_at IS NULL),
+	       (SELECT COALESCE(SUM(m.out),0) FROM messages m INDEXED BY messages_chat_out_idx WHERE m.chat_id=chats_state.chat_id AND m.deleted_at IS NULL),
 	       first_message_id, first_message_date, first_message_text,
 	       last_message_id, last_message_date, last_message_text,
 	       history_complete, history_first_message_date, history_gap_from, history_gap_to,
  COALESCE((SELECT is_contact FROM people WHERE id=chats_state.chat_id),0)
-	FROM chats_state
-	WHERE (? = '' OR type = ?)` + cond + `
-	ORDER BY last_message_date DESC, chat_id
-	LIMIT ?`
+	FROM page JOIN chats_state ON chats_state.chat_id=page.chat_id
+	ORDER BY page.last_date DESC, page.chat_id`
 	args = append([]any{chatType, chatType}, args...)
 	args = append(args, limit)
 	rows, err := db.read.QueryContext(ctx, query, args...)

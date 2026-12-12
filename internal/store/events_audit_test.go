@@ -7,6 +7,26 @@ import (
 	"time"
 )
 
+func TestPruneEventsCommitsBoundedBatches(t *testing.T) {
+	db := openTestDB(t)
+	if _, err := db.write.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2100) INSERT INTO events(type,created_at,payload) SELECT 'status',1,'{}' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.write.Exec(`CREATE TRIGGER stop_prune BEFORE DELETE ON events WHEN old.id=1001 BEGIN SELECT RAISE(ABORT,'stop'); END`); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := db.PruneEvents(context.Background(), time.Unix(2, 0), 0)
+	if err == nil || deleted != 1000 {
+		t.Fatalf("deleted=%d error=%v, want first batch committed and an error", deleted, err)
+	}
+	if count := schemaCount(t, db.read, `SELECT count(*) FROM events`); count != 1100 {
+		t.Fatalf("remaining=%d, want 1100", count)
+	}
+	if high, err := db.EventHighWater(context.Background()); err != nil || high != 2100 {
+		t.Fatalf("high water=%d error=%v", high, err)
+	}
+}
+
 func TestAudit07_EventsRefusals(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
