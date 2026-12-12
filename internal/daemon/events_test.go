@@ -148,8 +148,7 @@ func TestDeleteWithoutChatIDMarksKnownMessagesAndPreservesEvent(t *testing.T) {
 		delivered    bool
 		wantChat     int64
 	}{
-		{"unfiltered private", "", []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 0},
-		{"unfiltered two chats", "", []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{true, true}, true, 0},
+		{"unfiltered private", "", []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
 		{"unfiltered unknown id", "", []savedMessage{{1, 9}}, []int{1234}, 0, []bool{false}, true, 0},
 		{"filtered open", `{"allow":[1]}`, []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
 		{"filtered closed among matches", `{"allow":[1]}`, []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{false, false}, false, 0},

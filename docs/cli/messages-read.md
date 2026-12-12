@@ -548,7 +548,7 @@ tg message watch [flags]
 | `type` | Stored and replayed | `data` |
 | --- | --- | --- |
 | `message.new`, `message.edit` | yes | the message, in the shape of [Message fields](#rules-shared-by-message-reads) |
-| `message.delete` | yes | `ids` and, when Telegram names the chat, `chat_id` |
+| `message.delete` | yes | `ids` and `chat_id` when the chat is known locally or named by Telegram; deletions spanning chats are split into events |
 | `reaction` | yes | `chat_id`, `message_id`, `reactions` (a list of `emoji` and `count`) |
 | `read` | live only | `chat_id`, `max_id`, `outbox` |
 | `typing` | live only | `chat_id`, `user_id`, `action` |
