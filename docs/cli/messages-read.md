@@ -688,7 +688,7 @@ Telegram input errors for an id, an empty message, overly long text, or an unsup
 
 ### tg message download
 
-Download media to a directory explicitly allowed by the owner in `access.downloads`. `--output` must be an existing absolute directory. At most 20 messages, 100 MiB per file and 500 MiB per call are allowed. Protected content is refused. Existing files are not overwritten. `--dry-run` checks metadata without writing. A partial success exits with code 1.
+Download media to a directory explicitly allowed by the owner in `access.downloads`. `--output` must be an existing absolute directory. At most 20 messages, 100 MiB per file and 500 MiB per call are allowed. Protected content is refused. Existing files are not overwritten. `--dry-run` checks metadata without writing. A partial success exits with code 1 and retains `partial` and `errors` with `--fields`; JSONL ends with a separate line containing those fields.
 
 ```text
 tg message download <chat> <id>... --output <directory>

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"io"
 
 	"github.com/spf13/cobra"
@@ -19,16 +20,45 @@ func emitList[T any](a *app, cmd *cobra.Command, settings outputSettings, result
 }
 
 func emitListAtPath[T any](a *app, cmd *cobra.Command, settings outputSettings, itemPath string, result any, items []T, nextCursor string) error {
+	partial := isPartial(result)
 	var lines func(io.Writer) error
 	if settings.format == output.FormatJSONL {
 		paths := output.ItemPaths(settings.fields, itemPath)
 		lines = func(w io.Writer) error {
-			return output.SelectLinesWithThrottle(w, items, nextCursor, paths, a.throttledMS)
+			if err := output.SelectLinesWithThrottle(w, items, nextCursor, paths, a.throttledMS); err != nil {
+				return err
+			}
+			if partial {
+				raw, err := json.Marshal(result)
+				if err != nil {
+					return err
+				}
+				var metadata struct {
+					Errors json.RawMessage `json:"errors"`
+				}
+				if err := json.Unmarshal(raw, &metadata); err != nil {
+					return err
+				}
+				return json.NewEncoder(w).Encode(struct {
+					Partial bool            `json:"partial"`
+					Errors  json.RawMessage `json:"errors"`
+				}{true, metadata.Errors})
+			}
+			return nil
 		}
 	} else {
 		settings.fields = output.ResultPaths(settings.fields, itemPath, schema.Fields(a.specs[cmd].Result))
+		if partial && len(settings.fields) > 0 {
+			settings.fields = append(settings.fields, "partial", "errors")
+		}
 	}
-	return a.emit(settings, result, lines)
+	if err := a.emit(settings, result, lines); err != nil {
+		return err
+	}
+	if partial && settings.format == output.FormatHuman {
+		return printPartialSummary(a.deps.Stdout, cmd, result)
+	}
+	return nil
 }
 
 // callOne connects to the daemon, runs one RPC and closes the connection.
