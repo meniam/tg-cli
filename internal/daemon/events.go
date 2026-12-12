@@ -376,12 +376,43 @@ func (d *daemon) pruneEvents(ctx context.Context, every, retention time.Duration
 	prune()
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
+	optimizeTicker := time.NewTicker(6 * time.Hour)
+	defer optimizeTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			prune()
+			d.checkpointDatabases(ctx)
+		case <-optimizeTicker.C:
+			d.optimizeDatabases(ctx)
+		}
+	}
+}
+
+func (d *daemon) checkpointDatabases(ctx context.Context) {
+	if size, err := d.store.CheckpointWAL(ctx); err != nil {
+		d.log.Error("database checkpoint failed", "error", err)
+	} else {
+		d.log.Info("database WAL size", "database", "store", "wal_bytes", size)
+	}
+	if d.vectors != nil {
+		if size, err := d.vectors.CheckpointWAL(ctx); err != nil {
+			d.log.Error("vector database checkpoint failed", "error", err)
+		} else {
+			d.log.Info("database WAL size", "database", "vectors", "wal_bytes", size)
+		}
+	}
+}
+
+func (d *daemon) optimizeDatabases(ctx context.Context) {
+	if err := d.store.Optimize(ctx); err != nil {
+		d.log.Error("database optimization failed", "error", err)
+	}
+	if d.vectors != nil {
+		if err := d.vectors.Optimize(ctx); err != nil {
+			d.log.Error("vector database optimization failed", "error", err)
 		}
 	}
 }

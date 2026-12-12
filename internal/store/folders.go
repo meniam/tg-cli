@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -116,27 +115,70 @@ func (db *DB) Folders(ctx context.Context, filter ChatFilter) (rpc.FoldersResult
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var raw string
 		if err = rows.Scan(&raw); err != nil {
+			rows.Close()
 			return out, err
 		}
 		var f rpc.Folder
 		if err = json.Unmarshal([]byte(raw), &f); err != nil {
+			rows.Close()
 			return out, err
 		}
 		f = visibleFolder(f, filter)
-		for _, peers := range [][]rpc.FolderPeer{f.Pinned, f.Include, f.Exclude} {
-			for i := range peers {
-				peers[i].Title = ""
-				err := db.read.QueryRowContext(ctx, `SELECT title FROM chats WHERE id=?`, peers[i].ID).Scan(&peers[i].Title)
-				if err != nil && err != sql.ErrNoRows {
-					return out, err
-				}
-			}
-		}
 		out.Folders = append(out.Folders, f)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out, err
+	}
+	if err := rows.Close(); err != nil {
+		return out, err
+	}
+	ids := make(map[int64]struct{})
+	for _, folder := range out.Folders {
+		for _, peers := range [][]rpc.FolderPeer{folder.Pinned, folder.Include, folder.Exclude} {
+			for _, peer := range peers {
+				ids[peer.ID] = struct{}{}
+			}
+		}
+	}
+	args := make([]any, 0, len(ids))
+	for id := range ids {
+		args = append(args, id)
+	}
+	titles := make(map[int64]string, len(ids))
+	for len(args) > 0 {
+		n := min(len(args), 500)
+		rows, err := db.read.QueryContext(ctx, `SELECT id,title FROM chats WHERE id IN (`+placeholders(n)+`)`, args[:n]...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var id int64
+			var title string
+			if err := rows.Scan(&id, &title); err != nil {
+				rows.Close()
+				return out, err
+			}
+			titles[id] = title
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return out, err
+		}
+		if err := rows.Close(); err != nil {
+			return out, err
+		}
+		args = args[n:]
+	}
+	for _, folder := range out.Folders {
+		for _, peers := range [][]rpc.FolderPeer{folder.Pinned, folder.Include, folder.Exclude} {
+			for i := range peers {
+				peers[i].Title = titles[peers[i].ID]
+			}
+		}
+	}
+	return out, nil
 }

@@ -159,9 +159,9 @@ account method: offline is not the same as unauthorized. The view is one row per
 chat of `chats`, joined to the saved dialog state, the stored messages that are not
 deleted and the sync state of the history. The access lists apply inside the
 query, before `--limit`, so a closed chat is absent and takes no place in the
-answer. Every message aggregate is a correlated subquery on the chat id, so the
-cost follows the number of chats in the answer and uses
-`messages(chat_id, out) WHERE deleted_at IS NULL` and `messages(chat_id, date)`.
+answer. The last stored message date is read for every visible chat to choose the
+page; the other message aggregates are read only for chats on that page. They use
+`messages(chat_id, out) WHERE deleted_at IS NULL` and `messages(chat_id, date, id)`.
 Rows follow the most recent stored message first. See [the command reference](cli/chats.md#tg-chat-overview).
 
 `chat info` reads the creation date, the scam, fake and restriction flags and the

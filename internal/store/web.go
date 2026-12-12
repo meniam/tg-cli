@@ -55,13 +55,22 @@ func (db *DB) WebPinned(ctx context.Context, chatID int64) ([]Message, error) {
 
 // WebTopics lists topics represented in the local history and their known titles.
 func (db *DB) WebTopics(ctx context.Context, chatID int64) ([]rpc.WebTopic, error) {
-	rows, err := db.read.QueryContext(ctx, `SELECT m.topic_id,
-		COALESCE((SELECT json_extract(n.raw,'$.action.title') FROM messages n
-			WHERE n.chat_id=m.chat_id AND n.deleted_at IS NULL AND (n.topic_id=m.topic_id OR n.id=m.topic_id)
-			AND json_extract(n.raw,'$.action._') IN ('messageActionTopicEdit','messageActionTopicCreate')
-			AND json_type(n.raw,'$.action.title')='text' ORDER BY n.id DESC LIMIT 1), '')
-		FROM messages m WHERE m.chat_id=? AND m.deleted_at IS NULL AND m.topic_id>0
-		GROUP BY m.topic_id ORDER BY max(m.id) DESC LIMIT 100`, chatID)
+	rows, err := db.read.QueryContext(ctx, `WITH topics AS MATERIALIZED (
+		SELECT topic_id,max(id) last_id FROM messages
+		WHERE chat_id=? AND deleted_at IS NULL AND topic_id>0 GROUP BY topic_id
+	), actions AS MATERIALIZED (
+		SELECT topic_id,id,json_extract(raw,'$.action.title') title FROM messages
+		WHERE chat_id=? AND deleted_at IS NULL
+		AND json_extract(raw,'$.action._') IN ('messageActionTopicEdit','messageActionTopicCreate')
+		AND json_type(raw,'$.action.title')='text'
+	), targets AS (
+		SELECT topic_id target,id,title FROM actions WHERE topic_id>0
+		UNION ALL SELECT id target,id,title FROM actions
+	), ranked AS (
+		SELECT target,title,row_number() OVER (PARTITION BY target ORDER BY id DESC) rn FROM targets
+	)
+	SELECT t.topic_id,coalesce(r.title,'') FROM topics t
+	LEFT JOIN ranked r ON r.target=t.topic_id AND r.rn=1 ORDER BY t.last_id DESC LIMIT 100`, chatID, chatID)
 	if err != nil {
 		return nil, err
 	}

@@ -161,7 +161,19 @@ func (db *DB) PruneEvents(ctx context.Context, olderThan time.Time, keep int) (i
 	if _, err := tx.ExecContext(ctx, `INSERT INTO account_state(key,value,updated_at) VALUES('events.high_water',?,?) ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)),updated_at=excluded.updated_at`, fmt.Sprint(last), db.now().Unix()); err != nil {
 		return 0, fmt.Errorf("save event high water: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM events WHERE created_at<? OR id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)`, olderThan.Unix(), keep)
+	var boundary int64
+	hasBoundary := keep == 0 && last > 0
+	if keep > 0 {
+		err := tx.QueryRowContext(ctx, `SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?`, keep-1).Scan(&boundary)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("read event boundary: %w", err)
+		}
+		hasBoundary = err == nil
+	} else {
+		boundary = last
+	}
+	const byAge = `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at<? AND id<=? ORDER BY created_at,id LIMIT 1000)`
+	result, err := tx.ExecContext(ctx, byAge, olderThan.Unix(), last)
 	if err != nil {
 		return 0, fmt.Errorf("prune events: %w", err)
 	}
@@ -172,5 +184,39 @@ func (db *DB) PruneEvents(ctx context.Context, olderThan time.Time, keep int) (i
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit event prune: %w", err)
 	}
-	return int(deleted), nil
+	total := int(deleted)
+	pruneBatches := func(query string, args ...any) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			result, err := db.write.ExecContext(ctx, query, args...)
+			if err != nil {
+				return fmt.Errorf("prune events: %w", err)
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			total += int(n)
+			if n < 1000 {
+				return nil
+			}
+		}
+	}
+	if deleted == 1000 {
+		if err := pruneBatches(byAge, olderThan.Unix(), last); err != nil {
+			return total, err
+		}
+	}
+	if hasBoundary {
+		query := `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE id<? ORDER BY id LIMIT 1000)`
+		if keep == 0 {
+			query = `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE id<=? ORDER BY id LIMIT 1000)`
+		}
+		if err := pruneBatches(query, boundary); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }

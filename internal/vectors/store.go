@@ -177,6 +177,10 @@ func Open(path string) (*Store, error) {
 		write.Close()
 		return nil, err
 	}
+	if _, err := write.Exec(`PRAGMA optimize=0x10002`); err != nil {
+		write.Close()
+		return nil, fmt.Errorf("optimize vectors: %w", err)
+	}
 
 	read, err := sql.Open("sqlite", dsn(path, "ro"))
 	if err != nil {
@@ -190,6 +194,30 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("connect vectors read pool: %w", err)
 	}
 	return &Store{path: path, write: write, read: read, now: time.Now, groups: map[modelKey]*group{}}, nil
+}
+
+// Optimize refreshes SQLite planner statistics when needed.
+func (s *Store) Optimize(ctx context.Context) error {
+	if _, err := s.write.ExecContext(ctx, `PRAGMA optimize`); err != nil {
+		return fmt.Errorf("optimize vectors: %w", err)
+	}
+	return nil
+}
+
+// CheckpointWAL checkpoints available frames and returns the WAL file size.
+func (s *Store) CheckpointWAL(ctx context.Context) (int64, error) {
+	var busy, frames, checkpointed int
+	if err := s.write.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed); err != nil {
+		return 0, fmt.Errorf("checkpoint vectors WAL: %w", err)
+	}
+	info, err := os.Stat(s.path + "-wal")
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect vectors WAL: %w", err)
+	}
+	return info.Size(), nil
 }
 
 func dsn(path, mode string) string {

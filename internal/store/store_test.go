@@ -30,6 +30,33 @@ func newestMigrationVersion(t *testing.T) int {
 	return migrations[len(migrations)-1].version
 }
 
+func TestOpenCollectsStatistics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.write.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO messages(chat_id,id,date,raw,first_seen_at,last_seen_at) SELECT 42,i,i,'{}',1,1 FROM n`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.read.QueryRow(`SELECT count(*) FROM sqlite_stat1`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count == 0 {
+		t.Fatal("SQLite statistics were not collected")
+	}
+}
+
 func TestOpenCreatesPrivateFileAndMigrates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -180,7 +207,7 @@ func TestPragmasAndConcurrentRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var count int
-	if err := db.read.QueryRowContext(ctx, `SELECT count(*) FROM meta`).Scan(&count); err != nil {
+	if err := db.read.QueryRowContext(ctx, `SELECT count(*) FROM meta WHERE key IN ('committed','pending')`).Scan(&count); err != nil {
 		t.Fatalf("read while writer transaction is open: %v", err)
 	}
 	if count != 1 {
