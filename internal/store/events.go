@@ -144,7 +144,7 @@ func (db *DB) FirstEventID(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
-// PruneEvents removes entries older than the cutoff or outside the newest keep.
+// PruneEvents removes the old journal prefix and entries outside the newest keep.
 func (db *DB) PruneEvents(ctx context.Context, olderThan time.Time, keep int) (int, error) {
 	if keep < 0 {
 		return 0, errors.New("event retention count must not be negative")
@@ -172,8 +172,12 @@ func (db *DB) PruneEvents(ctx context.Context, olderThan time.Time, keep int) (i
 	} else {
 		boundary = last
 	}
-	const byAge = `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at<? AND id<=? ORDER BY created_at,id LIMIT 1000)`
-	result, err := tx.ExecContext(ctx, byAge, olderThan.Unix(), last)
+	var ageBoundary sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(id) FROM events WHERE created_at>=? AND id<=?`, olderThan.Unix(), last).Scan(&ageBoundary); err != nil {
+		return 0, fmt.Errorf("read event age boundary: %w", err)
+	}
+	const byAge = `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE id<=? AND (? IS NULL OR id<?) ORDER BY id LIMIT 1000)`
+	result, err := tx.ExecContext(ctx, byAge, last, ageBoundary, ageBoundary)
 	if err != nil {
 		return 0, fmt.Errorf("prune events: %w", err)
 	}
@@ -205,7 +209,7 @@ func (db *DB) PruneEvents(ctx context.Context, olderThan time.Time, keep int) (i
 		}
 	}
 	if deleted == 1000 {
-		if err := pruneBatches(byAge, olderThan.Unix(), last); err != nil {
+		if err := pruneBatches(byAge, last, ageBoundary, ageBoundary); err != nil {
 			return total, err
 		}
 	}

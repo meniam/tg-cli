@@ -85,6 +85,17 @@ func (d *daemon) searchSemantic(ctx context.Context, params json.RawMessage) (an
 	if err != nil {
 		return nil, err
 	}
+	release, err := d.lockAccess(func(current access.Policy) error {
+		policy = current
+		if chatID != nil && !policy.Allowed(*chatID) {
+			return rpc.ErrChatNotFound()
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	fused := fuseFragments(limit, exact, stemmed, leg.hits, leg.metas)
 	result := rpc.SemanticSearchResult{Fragments: make([]rpc.SemanticFragment, 0, len(fused)), VectorSkipped: leg.skipped, VectorDropped: leg.dropped}
 	chatIDs := make([]int64, 0, len(fused))
