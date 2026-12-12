@@ -39,6 +39,8 @@ What is not covered: the engine recognises Russian only and does not check the l
 
 ### tg voice install
 
+A second concurrent install fails with `another voice install is running`.
+
 Downloads the engine into `<home>/models/gigaam`: the sherpa-onnx runtime, the GigaAM v3 model and the Silero VAD model, only from the links and with the SHA-256 sums fixed in the program. Each archive is checked against its size and sum before it is unpacked, and unpacked without leaving its directory (no `..`, absolute names or links). The directories get mode 0700 and the files 0600. The command runs in this process and needs neither the Daemon nor Telegram. A repeat run fetches only what is missing. Progress goes to stderr.
 
 ```text

@@ -252,6 +252,12 @@ func mergeText(old, incoming *string) *string {
 	}
 	return old
 }
+func mergeUsername(old, incoming *string) *string {
+	if incoming != nil {
+		return incoming
+	}
+	return old
+}
 func mergeInt(old, incoming *int64) *int64 {
 	if incoming != nil {
 		return incoming
@@ -288,7 +294,7 @@ func mergeChat(old, incoming Chat, exists bool, now int64) Chat {
 	if exists {
 		c.Type = nonEmpty(old.Type, incoming.Type)
 		c.Title = nonEmpty(old.Title, incoming.Title)
-		c.Username = mergeText(old.Username, incoming.Username)
+		c.Username = mergeUsername(old.Username, incoming.Username)
 		c.About = mergeText(old.About, incoming.About)
 		c.Members = mergeInt(old.Members, incoming.Members)
 		c.Forum = mergeBool(old.Forum, incoming.Forum)
@@ -308,7 +314,7 @@ func mergeChat(old, incoming Chat, exists bool, now int64) Chat {
 		c.FirstSeenAt = now
 	}
 	c.LastSeenAt = now
-	c.SearchText = textnorm.Normalize(strings.Join([]string{c.Title, textValue(c.Username), textValue(c.About)}, " "))
+	c.SearchText = chatSearchText(c.Title, c.Username, c.About)
 	return c
 }
 
@@ -336,6 +342,11 @@ func (db *DB) UpsertChats(ctx context.Context, chats []Chat) error {
 			return fmt.Errorf("read chat %d: %w", incoming.ID, err)
 		}
 		c := mergeChat(old, incoming, exists, now)
+		if incoming.Username != nil && *incoming.Username != "" {
+			if err := clearUsernameOwners(ctx, tx, c.ID, *incoming.Username, now); err != nil {
+				return err
+			}
+		}
 		query := insert
 		if !exists || c.SearchText != old.SearchText {
 			query += `,search_text=excluded.search_text`
@@ -370,7 +381,7 @@ func phoneDigits(phone *string) string {
 func mergePerson(old, incoming Person, exists bool, now int64) Person {
 	p := incoming
 	if exists {
-		p.Username = mergeText(old.Username, incoming.Username)
+		p.Username = mergeUsername(old.Username, incoming.Username)
 		p.FirstName = mergeText(old.FirstName, incoming.FirstName)
 		p.LastName = mergeText(old.LastName, incoming.LastName)
 		p.Phone = mergeText(old.Phone, incoming.Phone)
@@ -429,6 +440,11 @@ func upsertPeopleTx(ctx context.Context, tx *sql.Tx, people []Person, now int64)
 			return fmt.Errorf("read person %d: %w", incoming.ID, err)
 		}
 		p := mergePerson(old, incoming, exists, now)
+		if incoming.Username != nil && *incoming.Username != "" {
+			if err := clearUsernameOwners(ctx, tx, p.ID, *incoming.Username, now); err != nil {
+				return err
+			}
+		}
 		query := insert
 		if !exists || p.SearchText != old.SearchText {
 			query += `,search_text=excluded.search_text`
@@ -452,6 +468,61 @@ func upsertPeopleTx(ctx context.Context, tx *sql.Tx, people []Person, now int64)
 			return fmt.Errorf("mark messages of deleted people: %w", err)
 		}
 		ids = ids[n:]
+	}
+	return nil
+}
+
+// clearUsernameOwners removes a reassigned name from both local indexes.
+func clearUsernameOwners(ctx context.Context, tx *sql.Tx, id int64, username string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT `+chatColumns+` FROM chats WHERE id<>? AND lower(username)=lower(?)`, id, username)
+	if err != nil {
+		return err
+	}
+	var chats []Chat
+	for rows.Next() {
+		c, e := scanChat(rows)
+		if e != nil {
+			rows.Close()
+			return e
+		}
+		chats = append(chats, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, c := range chats {
+		empty := ""
+		updated := mergeChat(c, Chat{Username: &empty}, true, now)
+		if _, err := tx.ExecContext(ctx, `UPDATE chats SET username=NULL,search_text=? WHERE id=?`, updated.SearchText, c.ID); err != nil {
+			return err
+		}
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT `+personColumns+` FROM people WHERE id<>? AND lower(username)=lower(?)`, id, username)
+	if err != nil {
+		return err
+	}
+	var people []Person
+	for rows.Next() {
+		p, e := scanPerson(rows)
+		if e != nil {
+			rows.Close()
+			return e
+		}
+		people = append(people, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, p := range people {
+		empty := ""
+		updated := mergePerson(p, Person{Username: &empty}, true, now)
+		if _, err := tx.ExecContext(ctx, `UPDATE people SET username=NULL,search_text=? WHERE id=?`, updated.SearchText, p.ID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -512,7 +583,7 @@ func messageLastIndexes(messages []Message, strict bool) (map[[2]int64]int, erro
 	return last, nil
 }
 
-func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64) error {
+func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64, requestedAt ...int64) error {
 	const insertNew = `INSERT INTO messages (` + messageColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO NOTHING`
 	newStmt, err := tx.PrepareContext(ctx, insertNew)
 	if err != nil {
@@ -542,6 +613,9 @@ func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last 
 		old, err := scanMessage(tx.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE chat_id=? AND id=?`, incoming.ChatID, incoming.ID))
 		if err != nil {
 			return fmt.Errorf("read message %d/%d: %w", incoming.ChatID, incoming.ID, err)
+		}
+		if len(requestedAt) > 0 && requestedAt[0] > 0 && old.DeletedAt != nil && *old.DeletedAt >= requestedAt[0] {
+			continue
 		}
 		if old.Text != incoming.Text {
 			var version int

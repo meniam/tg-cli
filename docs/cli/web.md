@@ -36,6 +36,8 @@ Each viewer reads these settings at launch. Set them with `tg settings set`.
 The daemon reads `web.cache_bytes` (default 33554432) and `web.cache_ttl`
 (default `168h`) from the profile database on startup.
 
+The live feed removes deleted messages when a deletion event arrives.
+
 The browser shows only the history the daemon has saved. Use
 [`tg chat sync`](chats.md#tg-chat-sync) to load more history. Folder rules are applied to the local snapshot. If the folder list has not
 been saved yet, run [`tg folder list`](folders-and-account.md#tg-folder-list). Miniatures require the downloads directory next

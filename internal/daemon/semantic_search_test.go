@@ -33,10 +33,11 @@ const (
 // fakeQueryEmbedder stands in for Ollama: it returns a fixed vector for any query
 // and records what it was asked.
 type fakeQueryEmbedder struct {
-	info     embed.ModelInfo
-	infoErr  error
-	embedErr error
-	vector   []float32
+	beforeEmbed func()
+	info        embed.ModelInfo
+	infoErr     error
+	embedErr    error
+	vector      []float32
 	// block makes both calls wait for the context, like a hung service.
 	block bool
 
@@ -56,6 +57,9 @@ func (f *fakeQueryEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
 
 func (f *fakeQueryEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	f.embedCalls++
+	if f.beforeEmbed != nil {
+		f.beforeEmbed()
+	}
 	f.texts = append(f.texts, texts...)
 	if f.block {
 		<-ctx.Done()
@@ -715,4 +719,33 @@ func TestModelInfoWaitIsCancellable(t *testing.T) {
 	}
 	cancelFirst()
 	<-done
+}
+
+func TestSemanticSearchHidesChatClosedDuringEmbedding(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		t.Run(fmt.Sprint(scoped), func(t *testing.T) {
+			e := newSemanticEnv(t)
+			writeAccess(t, e.access, `{}`)
+			e.embedder.beforeEmbed = func() { writeAccess(t, e.access, fmt.Sprintf(`{"block":[%d]}`, semPublicChat)) }
+			p := rpc.SemanticSearchParams{Query: "Доставка"}
+			if scoped {
+				p.Chat = fmt.Sprint(semPublicChat)
+			}
+			got, err := e.d.searchSemantic(context.Background(), params(t, p))
+			if scoped {
+				if err == nil {
+					t.Fatal("expected closed chat error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range got.(rpc.SemanticSearchResult).Fragments {
+				if f.ChatID == semPublicChat {
+					t.Fatal("closed chat exposed")
+				}
+			}
+		})
+	}
 }

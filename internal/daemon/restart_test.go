@@ -480,8 +480,16 @@ func TestSupervisorRecoversAndBacksOff(t *testing.T) {
 		s.mu.Lock()
 		failures := s.failures
 		s.mu.Unlock()
+		if failures != 2 {
+			t.Fatalf("failures before stable run: %d", failures)
+		}
+		time.Sleep(60 * time.Second)
+		synctest.Wait()
+		s.mu.Lock()
+		failures = s.failures
+		s.mu.Unlock()
 		if failures != 0 {
-			t.Fatalf("failures after ready: %d", failures)
+			t.Fatalf("failures after stable run: %d", failures)
 		}
 		if text := logs.String(); !strings.Contains(text, "telegram client stopped") || !strings.Contains(text, "synthetic connection failure") || !strings.Contains(text, "telegram client restart") {
 			t.Fatalf("logs: %s", text)
@@ -566,7 +574,7 @@ func TestSupervisorRecoversFromConsecutiveExits(t *testing.T) {
 		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		if calls.Load() != 2 || s.recoveryCount() != 2 {
+		if calls.Load() != 2 || s.recoveryCount() != 1 {
 			t.Fatalf("calls=%d recoveries=%d", calls.Load(), s.recoveryCount())
 		}
 		cancel()

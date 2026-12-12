@@ -24,7 +24,9 @@ func toChat(e dialogs.Elem) (rpc.Chat, bool) {
 	switch p := d.Peer.(type) {
 	case *tg.PeerUser:
 		chat.ID, chat.Type = p.UserID, "user"
+		chat.UsernameUnknown = true
 		if u, ok := e.Entities.User(p.UserID); ok {
+			chat.UsernameUnknown = u.Min
 			chat.Raw = methodRaw(rawDialogs, u)
 			chat.Title = displayName(u)
 			chat.Username, _ = u.GetUsername()
@@ -40,7 +42,9 @@ func toChat(e dialogs.Elem) (rpc.Chat, bool) {
 		}
 	case *tg.PeerChannel:
 		chat.ID, chat.Type = -channelIDBase-p.ChannelID, "channel"
+		chat.UsernameUnknown = true
 		if c, ok := e.Entities.Channel(p.ChannelID); ok {
+			chat.UsernameUnknown = c.Min
 			chat.Raw = methodRaw(rawDialogs, c)
 			chat.Title = c.Title
 			chat.Username, _ = c.GetUsername()

@@ -60,7 +60,7 @@ func (w *parallelDownload) complete(expected int64) bool {
 }
 
 // WriteParallel publishes a complete, bounded download without replacing a file.
-func (d *DownloadDir) WriteParallel(ctx context.Context, name string, maxSize, expected int64, download func(io.Writer) error) (string, error) {
+func (d *DownloadDir) WriteParallel(ctx context.Context, name string, maxSize, expected int64, download func(io.Writer) error, publish ...func() (func(), error)) (string, error) {
 	if name == "" || filepath.Base(name) != name || name == "." || name == ".." || maxSize < 0 || expected < 0 || expected > maxSize {
 		return "", ErrDownloadSize
 	}
@@ -92,6 +92,13 @@ func (d *DownloadDir) WriteParallel(ctx context.Context, name string, maxSize, e
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if len(publish) > 0 && publish[0] != nil {
+		release, err := publish[0]()
+		if err != nil {
+			return "", err
+		}
+		defer release()
 	}
 	if err := d.root.Link(tmp, filepath.Join(d.rel, name)); err != nil {
 		return "", err

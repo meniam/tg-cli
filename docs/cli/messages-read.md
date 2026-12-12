@@ -163,6 +163,8 @@ tg message pinned @release_team --limit 5
 
 ### tg message search
 
+Telegram search pages fit a 768 KiB response budget; use `next_cursor` to continue a shortened page.
+
 Searches the messages of one chat, or across Telegram with `--public`.
 
 ```text
@@ -217,7 +219,7 @@ With `--public`:
 
 ### tg message context
 
-Reads the messages around one message.
+Reads the messages around one message. If the Telegram result exceeds the response budget, the target remains and `truncated: true` indicates that outer messages were removed.
 
 ```text
 tg message context <chat> <id> | context <message-link> [flags]
@@ -398,6 +400,8 @@ tg message export --local --after 4102 -- -1001234567890
 
 ### tg message export-month
 
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
+
 Writes one completed UTC calendar month of locally saved messages to an archive
 inside an owner-approved `downloads` root.
 
@@ -475,6 +479,8 @@ count, duplicate chat, or output outside `downloads`; 3 no Daemon; 4 unknown or 
 
 ### tg message export-verify
 
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
+
 Checks a monthly archive without contacting Telegram.
 
 ```text
@@ -548,7 +554,7 @@ tg message watch [flags]
 | `type` | Stored and replayed | `data` |
 | --- | --- | --- |
 | `message.new`, `message.edit` | yes | the message, in the shape of [Message fields](#rules-shared-by-message-reads) |
-| `message.delete` | yes | `ids` and, when Telegram names the chat, `chat_id` |
+| `message.delete` | yes | `ids` and `chat_id` when the chat is known locally or named by Telegram; deletions spanning chats are split into events |
 | `reaction` | yes | `chat_id`, `message_id`, `reactions` (a list of `emoji` and `count`) |
 | `read` | live only | `chat_id`, `max_id`, `outbox` |
 | `typing` | live only | `chat_id`, `user_id`, `action` |
@@ -688,7 +694,9 @@ Telegram input errors for an id, an empty message, overly long text, or an unsup
 
 ### tg message download
 
-Download media to a directory explicitly allowed by the owner in `access.downloads`. `--output` must be an existing absolute directory. At most 20 messages, 100 MiB per file and 500 MiB per call are allowed. Protected content is refused. Existing files are not overwritten. `--dry-run` checks metadata without writing. A partial success exits with code 1.
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
+
+Download media to a directory explicitly allowed by the owner in `access.downloads`. `--output` must be an existing absolute directory. At most 20 messages, 100 MiB per file and 500 MiB per call are allowed. Protected content is refused. Existing files are not overwritten. `--dry-run` checks metadata without writing. A partial success exits with code 1 and retains `partial` and `errors` with `--fields`; JSONL ends with a separate line containing those fields.
 
 ```text
 tg message download <chat> <id>... --output <directory>
@@ -718,3 +726,5 @@ size mismatch removes the temporary file and is reported as a Telegram error.
 
 `FLOOD_WAIT` pauses the account-wide throttle. For a part, a wait no longer than
 `behavior.flood_autowait` is waited out and the part is retried. For a longer wait, a call with no successful files returns the first error (code 6 if that error is `flood_wait`); a partial success returns code 1 and lists the failed item in `errors`. `--dry-run` makes no part request.
+
+If access to the chat or output directory is revoked during download, the call fails and removes the current temporary file. Files already published remain.

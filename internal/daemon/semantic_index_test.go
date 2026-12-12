@@ -766,3 +766,36 @@ func TestSemanticIndexIncrementalRetryKeepsCorrectCoverage(t *testing.T) {
 		t.Fatalf("retried pass: %+v", st)
 	}
 }
+
+type closingInfoEmbedder struct {
+	*fakeEmbedder
+	onInfo func()
+}
+
+func (e closingInfoEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
+	e.onInfo()
+	return e.fakeEmbedder.Info(ctx)
+}
+
+func TestIndexerSkipsChatClosedDuringInfo(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.seed(1, 1, semanticT0.Add(-time.Hour), 3)
+	d := f.d
+	d.opts.Access = nil
+	d.refreshAccess(t.Context())
+	d.ownerSecrets = NewOwnerSecrets(f.db)
+	const phrase = "test owner phrase"
+	if err := d.ownerSecrets.Init(t.Context(), phrase); err != nil {
+		t.Fatal(err)
+	}
+	d.embedder = closingInfoEmbedder{f.emb, func() {
+		if _, err := d.settingsWrite(t.Context(), "access.block", phrase, "set", []byte(`[1]`), nil); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	f.x.pass(t.Context())
+	_, _, texts := f.emb.counts()
+	if texts != 0 {
+		t.Fatalf("sent %d texts of closed chat", texts)
+	}
+}

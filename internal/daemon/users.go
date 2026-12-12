@@ -99,7 +99,7 @@ func (d *daemon) checkPersonWrite(id int64) error {
 }
 func (d *daemon) personFromContact(_ context.Context, c rpc.Contact) store.Person {
 	bot, deleted := c.IsBot, c.Deleted
-	return store.Person{Raw: c.Raw, ID: c.ID, FirstName: optionalText(c.FirstName), LastName: optionalText(c.LastName), Username: optionalText(c.Username), Phone: optionalText(c.Phone), IsBot: &bot, Deleted: &deleted}
+	return store.Person{Raw: c.Raw, ID: c.ID, FirstName: optionalText(c.FirstName), LastName: optionalText(c.LastName), Username: &c.Username, Phone: optionalText(c.Phone), IsBot: &bot, Deleted: &deleted}
 }
 func contactFromPerson(p store.Person) rpc.Contact {
 	c := rpc.Contact{ID: p.ID, FirstName: valueText(p.FirstName), LastName: valueText(p.LastName), Username: valueText(p.Username), Phone: valueText(p.Phone)}

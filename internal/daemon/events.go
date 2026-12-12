@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"tg-cli/internal/access"
 	"tg-cli/internal/rpc"
 	"tg-cli/internal/store"
 )
@@ -28,7 +29,7 @@ func eventCursor(id int64, pts, qts, date int) string {
 func (d *daemon) cursor(ctx context.Context, id int64) string {
 	client := d.telegram(ctx)
 	release := func() {}
-	if d.opts.NewTelegram != nil {
+	if _, leased := ctx.Value(telegramContextKey{}).(Telegram); d.opts.NewTelegram != nil && !leased {
 		var err error
 		ctx, client, release, err = d.acquireTelegram(ctx)
 		if err != nil {
@@ -58,6 +59,10 @@ func (d *daemon) cursor(ctx context.Context, id int64) string {
 func (d *daemon) handleEvent(event rpc.Event) {
 	d.eventMu.Lock()
 	defer d.eventMu.Unlock()
+	d.handleEventLocked(event)
+}
+
+func (d *daemon) handleEventLocked(event rpc.Event) {
 	defer func() {
 		if recover() != nil {
 			d.log.Error("event handler panic")
@@ -105,14 +110,59 @@ func (d *daemon) handleEvent(event rpc.Event) {
 				if len(deleteChats) == 0 {
 					return
 				}
-				for _, id := range deleteChats {
-					if !policy.Allowed(id) {
+			}
+			if len(deleteChats) > 0 {
+				grouped := make(map[int64][]int)
+				var unknown []int
+				for _, messageID := range data.IDs {
+					var chats []int64
+					if !d.retryEventWrite(ctx, func() error {
+						var err error
+						chats, err = find(ctx, []int{messageID})
+						return err
+					}) {
 						return
 					}
+					if len(chats) == 0 {
+						unknown = append(unknown, messageID)
+					}
+					visible := true
+					for _, chat := range chats {
+						if !policy.Allowed(chat) {
+							visible = false
+						}
+					}
+					if visible {
+						for _, chat := range chats {
+							grouped[chat] = append(grouped[chat], messageID)
+						}
+					}
 				}
-			}
-			if policy.Enabled() && len(deleteChats) == 1 {
-				event.ChatID = &deleteChats[0]
+				if len(deleteChats) == 1 && len(unknown) == 0 {
+					event.ChatID = &deleteChats[0]
+				} else {
+					for _, chat := range deleteChats {
+						if len(grouped[chat]) == 0 {
+							continue
+						}
+						part := event
+						part.ChatID = &chat
+						if event.DedupKey != "" {
+							part.DedupKey = fmt.Sprintf("%s:chat:%d", event.DedupKey, chat)
+						}
+						part.Data, _ = json.Marshal(rpc.MessageDeleteData{ChatID: &chat, IDs: grouped[chat]})
+						d.handleEventLocked(part)
+					}
+					if len(unknown) > 0 && !policy.Enabled() {
+						part := event
+						part.Data, _ = json.Marshal(rpc.MessageDeleteData{IDs: unknown})
+						if part.DedupKey != "" {
+							part.DedupKey += ":unknown"
+						}
+						d.handleEventLocked(part)
+					}
+					return
+				}
 			}
 		}
 	}
@@ -284,8 +334,18 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 		if d.getAuthLost() != "" || !d.account.authorized() {
 			return rpc.ReplayPlan{}, rpc.NewError(rpc.CodeNotAuthorized, "not logged in")
 		}
-	} else if err := d.requireAccount(ctx); err != nil {
-		return rpc.ReplayPlan{}, err
+	} else {
+		if d.opts.NewTelegram != nil {
+			leasedCtx, client, release, err := d.acquireTelegram(ctx)
+			if err != nil {
+				return rpc.ReplayPlan{}, err
+			}
+			defer release()
+			ctx = context.WithValue(leasedCtx, telegramContextKey{}, client)
+		}
+		if err := d.requireAccount(ctx); err != nil {
+			return rpc.ReplayPlan{}, err
+		}
 	}
 	filter := rpc.EventFilter{Types: params.Types, Topic: params.Topic}
 	storeFilter := store.EventFilter{Types: params.Types}
@@ -307,6 +367,15 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 		filter.ChatIDs = append(filter.ChatIDs, id)
 		storeFilter.ChatIDs = append(storeFilter.ChatIDs, id)
 	}
+	var replayPolicy access.Policy
+	release, err := d.lockAccess(func(policy access.Policy) error {
+		replayPolicy = policy
+		return readCheck(filter.ChatIDs...)(policy)
+	})
+	if err != nil {
+		return rpc.ReplayPlan{}, err
+	}
+	defer release()
 	last, err := d.store.EventHighWater(ctx)
 	if err != nil {
 		return rpc.ReplayPlan{}, err
@@ -345,8 +414,39 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 				break
 			}
 			position = entry.ID
-			if entry.ChatID != nil && !d.policy().Allowed(*entry.ChatID) {
+			policy := replayPolicy
+			if entry.ChatID != nil && !policy.Allowed(*entry.ChatID) {
 				continue
+			}
+			if entry.ChatID == nil && entry.Type == rpc.EventMessageDelete && policy.Enabled() {
+				var data rpc.MessageDeleteData
+				if json.Unmarshal(entry.Payload, &data) != nil {
+					continue
+				}
+				var visible []int
+				for _, id := range data.IDs {
+					chats, err := d.store.ChatsOfMessages(ctx, []int{id})
+					if err != nil {
+						return rpc.ReplayPlan{}, err
+					}
+					allowed := len(chats) > 0
+					for _, chat := range chats {
+						if !policy.Allowed(chat) {
+							allowed = false
+						}
+					}
+					if allowed {
+						visible = append(visible, id)
+					}
+				}
+				if len(visible) == 0 {
+					continue
+				}
+				data.IDs = visible
+				entry.Payload, err = json.Marshal(data)
+				if err != nil {
+					return rpc.ReplayPlan{}, err
+				}
 			}
 			event := rpc.Event{ID: d.cursor(ctx, entry.ID), Type: entry.Type, ChatID: entry.ChatID, Time: entry.CreatedAt.Format(time.RFC3339), Data: entry.Payload}
 			if rpc.MatchesTopic(event, params.Topic) {

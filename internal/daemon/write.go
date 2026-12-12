@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"tg-cli/internal/access"
 	"tg-cli/internal/chatref"
 	"tg-cli/internal/rpc"
 )
@@ -123,29 +122,7 @@ func (d *daemon) writeReference(ctx context.Context, value string, writing bool)
 
 // lockChatWrite keeps revocations ordered with the Telegram write.
 func (d *daemon) lockChatWrite(id int64, readIDs ...int64) (func(), error) {
-	policy := d.policy()
-	d.accessMu.RLock()
-	if d.accessSnapshot != nil {
-		policy = *d.accessSnapshot
-	}
-	if d.legacyAccessPresent() || d.legacyConfigPresent() {
-		policy = access.Denied()
-	}
-	if !policy.Allowed(id) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrChatNotFound()
-	}
-	for _, readID := range readIDs {
-		if !policy.Allowed(readID) {
-			d.accessMu.RUnlock()
-			return nil, rpc.ErrChatNotFound()
-		}
-	}
-	if !policy.WriteAllowed(id) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrWriteDisabled()
-	}
-	return d.accessMu.RUnlock, nil
+	return d.lockAccess(writeCheck(id, readIDs...))
 }
 
 func (d *daemon) messageSend(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -433,7 +410,12 @@ func (d *daemon) messageReact(ctx context.Context, raw json.RawMessage) (any, er
 	if p.DryRun {
 		return rpc.ReactResult{ChatID: id, ID: p.ID, Emoji: p.Emoji, Removed: p.Remove, DryRun: true, Action: "react", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).React(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +438,12 @@ func (d *daemon) messagePin(ctx context.Context, raw json.RawMessage) (any, erro
 	if p.DryRun {
 		return rpc.PinResult{ChatID: id, ID: p.ID, Pinned: true, DryRun: true, Action: "pin", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).Pin(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +467,12 @@ func (d *daemon) messageUnpin(ctx context.Context, raw json.RawMessage) (any, er
 	if p.DryRun {
 		return rpc.PinResult{ChatID: id, ID: p.ID, Pinned: false, DryRun: true, Action: "unpin", Count: 1}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	res, err := d.telegram(ctx).Unpin(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}

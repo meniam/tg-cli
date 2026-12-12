@@ -61,6 +61,22 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 		}
 		m.fail(task, err)
 	}
+	recordSavedPage := func(loaded int) error {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+		defer cancel()
+		progress, _, err := m.d.store.SyncState(readCtx, task.ChatID)
+		if err != nil {
+			return err
+		}
+		m.recordPage(task, &progress, loaded)
+		return nil
+	}
+	progress, _, err := m.d.store.SyncState(ctx, task.ChatID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	gap := store.CatchupGap{OriginalFrom: progress.GapFrom, OriginalTo: progress.GapTo, ExpectedFrom: progress.GapFrom, ExpectedTo: progress.GapTo, AliveAt: task.aliveAt}
 	offset, loaded, minID := 0, 0, 0
 	for {
 		timer := m.clock.NewTimer(task.pause())
@@ -80,6 +96,7 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 			m.finish(task, rpc.HistorySyncFailed, rpc.CodeNotFound, rpc.ErrChatNotFound().Message)
 			return
 		}
+		gap.RequestedAt = time.Now().Unix()
 		page, err := client.HistoryPage(ctx, task.ref, offset)
 		if err != nil {
 			fail(err)
@@ -94,7 +111,15 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 			return
 		}
 		if page.Empty {
-			m.recordPage(task, nil, 0)
+			gap.Finished = true
+			if err := m.d.store.SaveCatchupPageWithGap(ctx, task.ChatID, nil, nil, &gap); err != nil {
+				fail(err)
+				return
+			}
+			if err := recordSavedPage(0); err != nil {
+				fail(err)
+				return
+			}
 			m.finish(task, rpc.HistorySyncDone, 0, "")
 			return
 		}
@@ -107,12 +132,6 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 			fail(err)
 			return
 		}
-		if err = m.d.store.SaveCatchupPage(ctx, task.ChatID, messages, people); err != nil {
-			fail(err)
-			return
-		}
-		m.recordPage(task, nil, len(messages))
-		m.d.voiceSyncPage(ctx, task.ChatID, messages, m.clock.Now())
 		stop := false
 		for _, msg := range messages {
 			if minID == 0 || msg.ID < minID {
@@ -122,6 +141,16 @@ func (m *historySyncManager) runCatchupTask(task *historySyncTask) {
 				stop = true
 			}
 		}
+		gap.GapTo, gap.Finished = minID, stop
+		if err = m.d.store.SaveCatchupPageWithGap(ctx, task.ChatID, messages, people, &gap); err != nil {
+			fail(err)
+			return
+		}
+		if err := recordSavedPage(len(messages)); err != nil {
+			fail(err)
+			return
+		}
+		m.d.voiceSyncPage(ctx, task.ChatID, messages, m.clock.Now())
 		loaded += len(messages)
 		if stop {
 			m.finish(task, rpc.HistorySyncDone, 0, "")

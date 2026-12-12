@@ -62,20 +62,16 @@ func (d *daemon) changeDialog(ctx context.Context, raw json.RawMessage, action s
 		}
 		return pinResult, nil
 	}
-	for _, id := range ids {
-		if !d.policy().Allowed(id) {
-			return nil, rpc.ErrChatNotFound()
-		}
+	release, err := d.lockAccess(dialogReadCheck(ids...))
+	if err != nil {
+		return nil, err
 	}
-	if !d.policy().DialogsAllowed() {
-		return nil, rpc.NewError(rpc.CodeWriteDisabled, "dialog management requires access.dialogs")
-	}
-	var err error
 	if archive {
 		err = d.telegram(ctx).ArchiveDialogs(ctx, refs, action == "archive")
 	} else {
 		err = d.telegram(ctx).PinDialog(ctx, refs[0], action == "pin")
 	}
+	release()
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +118,12 @@ func (d *daemon) changeNotify(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, rpc.NewError(rpc.CodeWriteDisabled, "dialog management requires access.dialogs")
 	}
 	ref := chatref.Ref{Kind: chatref.ID, ID: id}
+	release, err := d.lockAccess(dialogReadCheck(id))
+	if err != nil {
+		return nil, err
+	}
 	out, err := d.telegram(ctx).ChangeNotify(ctx, ref, p)
+	release()
 	if err != nil {
 		return nil, err
 	}

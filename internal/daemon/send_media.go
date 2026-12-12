@@ -72,37 +72,27 @@ func mediaFileError(err error) *rpc.Error {
 
 // lockMediaWrite holds the access boundary through the Telegram dispatch.
 func (d *daemon) lockMediaWrite(chatID int64, paths []string, files []rpc.MediaFile) (func(), error) {
-	current := d.policy()
-	d.accessMu.RLock()
-	if d.accessSnapshot != nil {
-		current = *d.accessSnapshot
-	}
-	if d.legacyAccessPresent() || d.legacyConfigPresent() {
-		current = access.Denied()
-	}
-	if !current.Allowed(chatID) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrChatNotFound()
-	}
-	if !current.WriteAllowed(chatID) || !current.FilesAllowed() {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrWriteDisabled()
-	}
-	for i, path := range paths {
-		checked, _, err := fileroot.Open(current.FileRoots(), path, fileroot.MaxFileSize)
-		if err != nil {
-			d.accessMu.RUnlock()
-			return nil, rpc.ErrWriteDisabled()
+	return d.lockAccess(func(current access.Policy) error {
+		if err := writeCheck(chatID)(current); err != nil {
+			return err
 		}
-		before, firstErr := files[i].File.Stat()
-		after, secondErr := checked.Stat()
-		_ = checked.Close()
-		if firstErr != nil || secondErr != nil || !os.SameFile(before, after) {
-			d.accessMu.RUnlock()
-			return nil, rpc.NewError(rpc.CodeInvalidParams, "file changed while opening")
+		if !current.FilesAllowed() {
+			return rpc.ErrWriteDisabled()
 		}
-	}
-	return d.accessMu.RUnlock, nil
+		for i, path := range paths {
+			checked, _, err := fileroot.Open(current.FileRoots(), path, fileroot.MaxFileSize)
+			if err != nil {
+				return rpc.ErrWriteDisabled()
+			}
+			before, firstErr := files[i].File.Stat()
+			after, secondErr := checked.Stat()
+			_ = checked.Close()
+			if firstErr != nil || secondErr != nil || !os.SameFile(before, after) {
+				return rpc.NewError(rpc.CodeInvalidParams, "file changed while opening")
+			}
+		}
+		return nil
+	})
 }
 
 func (d *daemon) messageSendMedia(ctx context.Context, raw json.RawMessage) (any, error) {

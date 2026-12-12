@@ -122,7 +122,7 @@ func fetchToFile(ctx context.Context, dir *fileroot.DownloadDir, name string, re
 	case req.ExpectedSize > 0 && f.Size != req.ExpectedSize:
 		return fmt.Errorf("%w: Telegram reports %d bytes, expected %d", ErrFileSizeMismatch, f.Size, req.ExpectedSize)
 	}
-	sum, err := dir.WriteParallel(ctx, name, req.MaxBytes, f.Size, fetch)
+	sum, err := dir.WriteParallel(ctx, name, req.MaxBytes, f.Size, fetch, nil)
 	if errors.Is(err, fileroot.ErrDownloadSize) {
 		return fmt.Errorf("%w: downloaded bytes differ from %d", ErrFileSizeMismatch, f.Size)
 	}

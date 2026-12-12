@@ -197,40 +197,29 @@ func adminTypeOK(action, kind string) bool {
 	}
 }
 func (d *daemon) lockAdminWrite(chatID, userID int64, requireWrite bool) (func(), error) {
-	policy := d.policy()
-	d.accessMu.RLock()
-	if d.accessSnapshot != nil {
-		policy = *d.accessSnapshot
-	}
-	if d.legacyAccessPresent() || d.legacyConfigPresent() {
-		policy = access.Denied()
-	}
-	if !policy.Allowed(chatID) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrChatNotFound()
-	}
-	if requireWrite && !policy.WriteAllowed(chatID) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrWriteDisabled()
-	}
-	if !requireWrite && !policy.AdminAllowed(chatID) {
-		d.accessMu.RUnlock()
-		return nil, rpc.ErrAdminDisabled()
-	}
-	if userID != 0 {
-		hide, _, blocked := policy.Filter()
-		if hide {
-			d.accessMu.RUnlock()
-			return nil, rpc.ErrChatNotFound()
+	return d.lockAccess(func(policy access.Policy) error {
+		if !policy.Allowed(chatID) {
+			return rpc.ErrChatNotFound()
 		}
-		for _, id := range blocked {
-			if id == userID {
-				d.accessMu.RUnlock()
-				return nil, rpc.ErrUnknownChatID()
+		if requireWrite && !policy.WriteAllowed(chatID) {
+			return rpc.ErrWriteDisabled()
+		}
+		if !requireWrite && !policy.AdminAllowed(chatID) {
+			return rpc.ErrAdminDisabled()
+		}
+		if userID != 0 {
+			hide, _, blocked := policy.Filter()
+			if hide {
+				return rpc.ErrChatNotFound()
+			}
+			for _, id := range blocked {
+				if id == userID {
+					return rpc.ErrUnknownChatID()
+				}
 			}
 		}
-	}
-	return d.accessMu.RUnlock, nil
+		return nil
+	})
 }
 
 func (d *daemon) chatAdmin(ctx context.Context, action string, raw json.RawMessage) (any, error) {
@@ -267,7 +256,12 @@ func (d *daemon) chatAdmin(ctx context.Context, action string, raw json.RawMessa
 			a := utf8.RuneCountInString(about)
 			return adminDryRun{DryRun: true, Action: action, Count: 1, TitleLength: &n, AboutLength: &a, Type: p.Type}, nil
 		}
+		release, err := d.lockAccess(createCheck)
+		if err != nil {
+			return nil, err
+		}
 		result, err := api.CreateChat(ctx, rpc.ChatCreateParams{Title: *p.Title, About: about, Type: p.Type})
+		release()
 		if err != nil {
 			return nil, err
 		}

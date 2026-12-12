@@ -332,16 +332,20 @@ func (d *daemon) accountSet(ctx context.Context, raw json.RawMessage) (any, erro
 	}
 	var first error
 	for i, c := range changes {
-		if !d.policy().ProfileAllowed() {
-			err = &rpc.Error{Code: rpc.CodeWriteDisabled, Message: "profile changes require access.profile", Data: map[string]any{"list": "profile"}}
-		} else if c.Flag == "personal-channel" && channel != nil && !d.policy().Allowed(channel.ID) {
-			err = rpc.ErrChatNotFound()
+		var ids []int64
+		if c.Flag == "personal-channel" && channel != nil {
+			ids = append(ids, channel.ID)
+		}
+		release, accessErr := d.lockAccess(profileCheck(ids...))
+		if accessErr != nil {
+			err = accessErr
 		} else {
 			target := (*chatref.Ref)(nil)
 			if c.Flag == "personal-channel" {
 				target = channel
 			}
 			c.Changed, err = d.telegram(ctx).SetAccountField(ctx, c.Flag, c.Value, p.EmojiStatusUntil, target)
+			release()
 		}
 		if err == nil {
 			out.Changes = append(out.Changes, c)
@@ -545,26 +549,19 @@ func (d *daemon) accountPrivacySet(ctx context.Context, raw json.RawMessage) (an
 	if err := d.moderation(record); err != nil {
 		return nil, fmt.Errorf("record moderation intent: %w", err)
 	}
-	policy := d.policy()
-	var denied error
-	if !policy.ProfileAllowed() {
-		denied = &rpc.Error{Code: rpc.CodeWriteDisabled, Message: "profile changes require access.profile", Data: map[string]any{"list": "profile"}}
-	}
-	if denied == nil {
-		for _, refs := range [][]chatref.Ref{au, du, ac, dc} {
-			for _, ref := range refs {
-				if !policy.Allowed(ref.ID) {
-					denied = rpc.ErrChatNotFound()
-					break
-				}
-			}
+	var ids []int64
+	for _, refs := range [][]chatref.Ref{au, du, ac, dc} {
+		for _, ref := range refs {
+			ids = append(ids, ref.ID)
 		}
 	}
-	if denied != nil {
-		d.finishModeration(record, denied)
-		return nil, denied
+	release, err := d.lockAccess(profileCheck(ids...))
+	if err != nil {
+		d.finishModeration(record, err)
+		return nil, err
 	}
 	result, err := d.telegram(ctx).AccountPrivacySet(ctx, p, au, du, ac, dc)
+	release()
 	record["time"] = time.Now().UTC().Format(time.RFC3339)
 	record["phase"] = "result"
 	record["outcome"] = writeOutcome(err)

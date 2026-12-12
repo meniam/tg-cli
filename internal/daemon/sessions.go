@@ -72,10 +72,12 @@ func (d *daemon) terminateSession(ctx context.Context, raw json.RawMessage) (any
 	if err := d.accountJournal(record); err != nil {
 		return nil, fmt.Errorf("record session termination intent: %w", err)
 	}
-	if !d.policy().SessionsAllowed() {
-		return nil, rpc.NewError(rpc.CodeWriteDisabled, "session termination requires access.sessions")
+	release, err := d.lockAccess(sessionsCheck())
+	if err != nil {
+		return nil, err
 	}
 	err = d.telegram(ctx).TerminateSession(ctx, target.Hash)
+	release()
 	record["time"] = time.Now().UTC().Format(time.RFC3339)
 	record["phase"] = "result"
 	record["outcome"] = "success"

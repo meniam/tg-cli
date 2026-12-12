@@ -52,3 +52,14 @@ func TestDownloadArgumentsAndValidation(t *testing.T) {
 		t.Fatalf("link: %+v", r)
 	}
 }
+
+func TestPartialDownloadKeepsErrors(t *testing.T) {
+	result := rpc.DownloadResult{Batch: rpc.Batch{Partial: true, Errors: []rpc.ItemError{{ID: 8, Code: "flood_wait", Message: "FLOOD_WAIT", RetryAfterSeconds: 90}}}, ChatID: 42, Files: []rpc.DownloadedFile{{MessageID: 7, Path: "/fake/42_7.jpg"}}}
+	for _, flags := range [][]string{{"--fields", "files.path"}, {"--format", "jsonl"}} {
+		args := append([]string{"message", "download", "42", "7", "8", "--output", "/fake"}, flags...)
+		r := runDiscoveryCLI(t, args, func(string, json.RawMessage) (any, error) { return result, nil }, nil)
+		if r.code != 1 || !strings.Contains(r.stdout, `"partial":true`) || !strings.Contains(r.stdout, `"errors"`) || !strings.Contains(r.stdout, `"retry_after_seconds":90`) {
+			t.Errorf("flags=%v response=%+v", flags, r)
+		}
+	}
+}

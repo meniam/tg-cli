@@ -72,3 +72,17 @@ func TestMethodTimeoutConnectionCloseCancelsHandler(t *testing.T) {
 		t.Fatal("the client call did not end after the close")
 	}
 }
+
+func TestMethodTimeoutsRegistered(t *testing.T) {
+	srv := NewServer(nil)
+	defer srv.Close()
+	for method := range MethodTimeouts {
+		srv.Handle(method, func(context.Context, json.RawMessage) (any, error) { return nil, nil })
+	}
+	srv.SetLongMethodTimeouts()
+	for method, want := range MethodTimeouts {
+		if got := srv.methodTimeouts[method]; got != want {
+			t.Errorf("%s timeout = %s, want %s", method, got, want)
+		}
+	}
+}

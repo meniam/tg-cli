@@ -104,6 +104,11 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 
+	if err := backfillChatSearchText(context.Background(), write); err != nil {
+		write.Close()
+		return nil, err
+	}
+
 	read, err := sql.Open("sqlite", dsn(path, "ro"))
 	if err != nil {
 		write.Close()

@@ -416,6 +416,9 @@ func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, runC
 	m.job.WaitSeconds = 0
 	m.job.UpdatedAt = m.now()
 	m.mu.Unlock()
+	if m.allowed != nil && !m.allowed(chat.ID) {
+		return
+	}
 	ctx, again, release, err := m.telegram(runCtx)
 	if err != nil {
 		m.recordFailure(chat.ID, runID, err)
@@ -425,6 +428,9 @@ func (m *chatFullSyncManager) waitFlood(chat store.FullSyncChat, runID int, runC
 	info, err := again.ChatFull(ctx, chat.ID)
 	if err != nil {
 		m.recordFailure(chat.ID, runID, err)
+		return
+	}
+	if m.allowed != nil && !m.allowed(info.ID) {
 		return
 	}
 	m.recordSuccess(chat.ID, runID, info)

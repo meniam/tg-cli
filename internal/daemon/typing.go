@@ -21,7 +21,12 @@ func (d *daemon) chatTyping(ctx context.Context, raw json.RawMessage) (any, erro
 	if p.DryRun {
 		return rpc.TypingResult{ChatID: id, Action: p.Action, DryRun: true}, nil
 	}
+	releaseAccess, err := d.lockChatWrite(id)
+	if err != nil {
+		return nil, err
+	}
 	result, err := d.telegram(ctx).Typing(ctx, ref, p)
+	releaseAccess()
 	if err != nil {
 		return nil, err
 	}

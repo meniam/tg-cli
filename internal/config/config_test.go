@@ -174,3 +174,17 @@ func TestCheckUnchangedRejectsLateSymlink(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseNameCannotBeVectorsSidecar(t *testing.T) {
+	for _, name := range []string{"vectors.db", "vectors.db-wal", "vectors.db-shm", "vectors.db-journal"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte("[files]\ndatabase = '"+name+"'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatal("expected collision to be rejected")
+			}
+		})
+	}
+}

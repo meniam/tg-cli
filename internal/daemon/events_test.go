@@ -148,11 +148,10 @@ func TestDeleteWithoutChatIDMarksKnownMessagesAndPreservesEvent(t *testing.T) {
 		delivered    bool
 		wantChat     int64
 	}{
-		{"unfiltered private", "", []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 0},
-		{"unfiltered two chats", "", []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{true, true}, true, 0},
+		{"unfiltered private", "", []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
 		{"unfiltered unknown id", "", []savedMessage{{1, 9}}, []int{1234}, 0, []bool{false}, true, 0},
 		{"filtered open", `{"allow":[1]}`, []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
-		{"filtered closed among matches", `{"allow":[1]}`, []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{false, false}, false, 0},
+		{"filtered closed among matches", `{"allow":[1]}`, []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{true, false}, true, 1},
 		{"filtered unknown id", `{"allow":[1]}`, []savedMessage{{1, 9}}, []int{1234}, 0, []bool{false}, false, 0},
 		{"channel with chat id", "", []savedMessage{{channelID, 9}}, []int{9}, channelID, []bool{true}, true, channelID},
 	} {
@@ -179,6 +178,10 @@ func TestDeleteWithoutChatIDMarksKnownMessagesAndPreservesEvent(t *testing.T) {
 				want.ID = "1.0.0.0"
 				if tc.wantChat != 0 {
 					want.ChatID = &tc.wantChat
+				}
+				if tc.name == "filtered closed among matches" {
+					want.Data, _ = json.Marshal(rpc.MessageDeleteData{ChatID: &tc.wantChat, IDs: []int{9}})
+					want.DedupKey += ":chat:1"
 				}
 				gotJSON, err := json.Marshal(got)
 				if err != nil {
@@ -579,5 +582,115 @@ func TestDeletedSenderMarksStoredMessages(t *testing.T) {
 		if got := rpcStoredMessage(stored).Sender.Deleted; got != want {
 			t.Errorf("message %d: sender.deleted = %v, want %v", id, got, want)
 		}
+	}
+}
+
+type stoppedReplayClient struct {
+	*fakeTelegram
+	calls int
+}
+
+func (f *stoppedReplayClient) Self(context.Context) (*rpc.User, error) {
+	f.calls++
+	return nil, errors.New("old client stopped")
+}
+
+func TestSubscribeAfterReplacementUsesCurrentClient(t *testing.T) {
+	d, _, _, _ := accessTestDaemon(t)
+	old := &stoppedReplayClient{fakeTelegram: newFake()}
+	current := newFake()
+	close(old.ready)
+	close(current.ready)
+	current.user = &rpc.User{ID: 42}
+	d.opts.Telegram = old
+	d.opts.NewTelegram = func(context.Context, TelegramConfig) (Telegram, error) { return current, nil }
+	d.admission.unblock(current)
+	_, err := d.replayEvents(context.Background(), rpc.SubscribeParams{})
+	if old.calls != 0 || err != nil {
+		t.Fatalf("old client calls=%d, replay error=%v", old.calls, err)
+	}
+	select {
+	case <-d.admission.block():
+	default:
+		t.Fatal("replay retained client lease")
+	}
+}
+
+func TestReplayHidesDeleteOfClosedChat(t *testing.T) {
+	d, _, _, path := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "old")})
+	d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: []int{9}}, "delete"))
+	page, err := d.store.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 1 || page[0].ChatID == nil || *page[0].ChatID != 1 {
+		t.Fatalf("stored event: %+v, %v", page, err)
+	}
+	writeAccess(t, path, `{"block":[1]}`)
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "0.0.0.0"})
+	if err != nil || len(plan.Events) != 0 {
+		t.Fatalf("replay: %+v, %v", plan, err)
+	}
+}
+
+func TestReplayHidesOldNullChatDelete(t *testing.T) {
+	d, _, db, path := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "old")})
+	raw, _ := json.Marshal(rpc.MessageDeleteData{IDs: []int{9}})
+	if _, _, err := db.AddEvent(ctx, store.Event{Type: rpc.EventMessageDelete, CreatedAt: time.Now(), Payload: raw, DedupKey: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	writeAccess(t, path, `{"block":[1]}`)
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "0.0.0.0"})
+	if err != nil || len(plan.Events) != 0 {
+		t.Fatalf("replay: %+v, %v", plan, err)
+	}
+}
+
+func TestDeleteOfTwoChatsSplits(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "one"), testMessage(10, 2, "two")})
+	d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: []int{9, 10}}, "delete"))
+	page, err := db.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 2 {
+		t.Fatalf("events: %+v, %v", page, err)
+	}
+	for _, e := range page {
+		var data rpc.MessageDeleteData
+		if err := json.Unmarshal(e.Payload, &data); err != nil || e.ChatID == nil || len(data.IDs) != 1 {
+			t.Fatalf("event: %+v %+v %v", e, data, err)
+		}
+	}
+}
+
+func TestReplayAfterAgePruneKeepsMiddleEvent(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, age := range []time.Duration{0, -8 * 24 * time.Hour, 0} {
+		if _, _, err := db.AddEvent(ctx, store.Event{Type: rpc.EventMessageNew, CreatedAt: now.Add(age), Payload: json.RawMessage(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.PruneEvents(ctx, now.Add(-7*24*time.Hour), 100); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "1.0.0.0"})
+	if err != nil || len(plan.Events) != 2 {
+		t.Fatalf("events=%+v err=%v", plan.Events, err)
+	}
+}
+
+func TestSplitDeleteWithoutDedupKeyDoesNotDeduplicate(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "one"), testMessage(10, 2, "two"), testMessage(11, 1, "three"), testMessage(12, 2, "four")})
+	for _, ids := range [][]int{{9, 10}, {11, 12}} {
+		d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: ids}, ""))
+	}
+	page, err := db.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 4 {
+		t.Fatalf("events=%+v err=%v", page, err)
 	}
 }
