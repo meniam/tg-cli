@@ -420,19 +420,29 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 				if json.Unmarshal(entry.Payload, &data) != nil {
 					continue
 				}
-				chats, err := d.store.ChatsOfMessages(ctx, data.IDs)
-				if err != nil {
-					return rpc.ReplayPlan{}, err
-				}
-				allowed := len(chats) > 0
-				for _, chat := range chats {
-					if !policy.Allowed(chat) {
-						allowed = false
-						break
+				var visible []int
+				for _, id := range data.IDs {
+					chats, err := d.store.ChatsOfMessages(ctx, []int{id})
+					if err != nil {
+						return rpc.ReplayPlan{}, err
+					}
+					allowed := len(chats) > 0
+					for _, chat := range chats {
+						if !policy.Allowed(chat) {
+							allowed = false
+						}
+					}
+					if allowed {
+						visible = append(visible, id)
 					}
 				}
-				if !allowed {
+				if len(visible) == 0 {
 					continue
+				}
+				data.IDs = visible
+				entry.Payload, err = json.Marshal(data)
+				if err != nil {
+					return rpc.ReplayPlan{}, err
 				}
 			}
 			event := rpc.Event{ID: d.cursor(ctx, entry.ID), Type: entry.Type, ChatID: entry.ChatID, Time: entry.CreatedAt.Format(time.RFC3339), Data: entry.Payload}
