@@ -561,3 +561,27 @@ func TestConcurrentChatFullStartKeepsFirstJob(t *testing.T) {
 		t.Fatalf("concurrent starts replaced the job: runID=%d first=%+v second=%+v", runID, first, second)
 	}
 }
+
+func TestFullRetrySkipsChatClosedDuringFloodWait(t *testing.T) {
+	tg := &fakeChatFullTelegram{flooding: map[int64]bool{1: true}}
+	m, db, clock := chatFullFixture(t, "", tg)
+	defer m.close()
+	allowed := true
+	m.allowed = func(int64) bool { return allowed }
+	clock.onSleep = func(wait time.Duration) {
+		if wait == 3*time.Second {
+			allowed = false
+		}
+	}
+	if _, err := m.start(context.Background(), "1", true); err != nil {
+		t.Fatal(err)
+	}
+	awaitState(t, m, rpc.ChatFullDone)
+	chat, err := db.GetChat(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tg.requests()) != 1 || chat.FullSyncedAt != nil {
+		t.Fatalf("requests=%v full_synced_at=%v", tg.requests(), chat.FullSyncedAt)
+	}
+}
