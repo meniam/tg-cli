@@ -811,3 +811,48 @@ func TestSnapshotAcrossBlockEdits(t *testing.T) {
 		t.Fatal("writer changed an earlier snapshot")
 	}
 }
+
+func TestIdleCacheReleasePreservesReadersAndReloadsChanges(t *testing.T) {
+	s := openTemp(t)
+	now := time.Unix(100, 0)
+	s.now = func() time.Time { return now }
+	ctx := t.Context()
+	put := func(id int64) {
+		t.Helper()
+		if err := s.Put(ctx, []Fragment{frag(1, id, []float32{1, 0})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() Snapshot {
+		t.Helper()
+		v, err := s.Snapshot(ctx, testModel, testDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	put(1)
+	reader := load()
+	now = now.Add(9 * time.Minute)
+	load()
+	now = now.Add(2 * time.Minute)
+	s.ReleaseIdle(10 * time.Minute)
+	if len(s.groups) != 1 {
+		t.Fatal("recent query did not refresh the idle deadline")
+	}
+	now = now.Add(9 * time.Minute)
+	put(10)
+	s.ReleaseIdle(10 * time.Minute)
+	if len(s.groups) != 0 || len(s.lastRead) != 0 {
+		t.Fatal("background write kept an idle group alive")
+	}
+	if _, ok := reader.Locate(1, 0, 1); !ok {
+		t.Fatal("released an in-flight snapshot")
+	}
+	if _, ok := reader.Locate(1, 0, 10); ok {
+		t.Fatal("background write changed an in-flight snapshot")
+	}
+	if _, ok := load().Locate(1, 0, 10); !ok {
+		t.Fatal("reloaded index lost a committed vector")
+	}
+}

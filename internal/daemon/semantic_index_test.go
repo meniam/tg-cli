@@ -49,7 +49,7 @@ func newFakeEmbedder() *fakeEmbedder {
 	return &fakeEmbedder{info: embed.ModelInfo{Name: "bge-m3:latest", Digest: "digest-1", Dim: 4}, entered: make(chan struct{}, 16)}
 }
 
-func (e *fakeEmbedder) Info(context.Context) (embed.ModelInfo, error) {
+func (e *fakeEmbedder) Identity(context.Context) (embed.ModelInfo, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.infoCalls++
@@ -776,9 +776,9 @@ type closingInfoEmbedder struct {
 	onInfo func()
 }
 
-func (e closingInfoEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
+func (e closingInfoEmbedder) Identity(ctx context.Context) (embed.ModelInfo, error) {
 	e.onInfo()
-	return e.fakeEmbedder.Info(ctx)
+	return e.fakeEmbedder.Identity(ctx)
 }
 
 func TestIndexerSkipsChatClosedDuringInfo(t *testing.T) {

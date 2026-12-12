@@ -117,6 +117,7 @@ type Store struct {
 	// groups are immutable; database reads and new generations are built outside it.
 	mu         sync.RWMutex
 	groups     map[modelKey]*group
+	lastRead   map[modelKey]time.Time
 	mutationMu sync.Mutex
 	loading    map[modelKey]*groupLoad
 	generation uint64
@@ -197,7 +198,7 @@ func Open(path string) (*Store, error) {
 		write.Close()
 		return nil, fmt.Errorf("connect vectors read pool: %w", err)
 	}
-	return &Store{path: path, write: write, read: read, now: time.Now, groups: map[modelKey]*group{}}, nil
+	return &Store{path: path, write: write, read: read, now: time.Now, groups: map[modelKey]*group{}, lastRead: make(map[modelKey]time.Time)}, nil
 }
 
 // Optimize refreshes SQLite planner statistics when needed.
@@ -282,16 +283,33 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.groups = map[modelKey]*group{}
+		clear(s.lastRead)
 		s.mu.Unlock()
 		s.closeErr = errors.Join(s.read.Close(), s.write.Close())
 	})
 	return s.closeErr
 }
 
+// ReleaseIdle drops the store's references only. In-flight searches retain
+// their immutable snapshot, and a subsequent query reloads it from SQLite.
+// Index writes do not count as reads.
+func (s *Store) ReleaseIdle(idle time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for k, at := range s.lastRead {
+		if now.Sub(at) >= idle {
+			delete(s.groups, k)
+			delete(s.lastRead, k)
+		}
+	}
+}
+
 // invalidate drops every loaded group; the next search reloads what it needs.
 func (s *Store) invalidate() {
 	s.mu.Lock()
 	s.groups = map[modelKey]*group{}
+	clear(s.lastRead)
 	s.generation++
 	s.mu.Unlock()
 }

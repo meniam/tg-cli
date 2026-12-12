@@ -1,11 +1,12 @@
 package tgclient
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,9 +21,19 @@ type StateKV interface {
 	Set(context.Context, string, json.RawMessage) error
 }
 
+// The profile store commits both keys atomically. Other StateKV implementations
+// keep the portable two-write path.
+type channelCheckpointWriter interface {
+	SetChannelCheckpoint(context.Context, string, string, int64, int) error
+}
+
 type updateStateStorage struct {
 	kv StateKV
 	mu sync.Mutex
+	// One updates manager owns writes for a profile. Retain at most one
+	// account's index and discard it after any failed commit.
+	cachedUser     int64
+	cachedChannels map[int64]int
 }
 
 var _ updates.StateStorage = (*updateStateStorage)(nil)
@@ -72,7 +83,11 @@ func (s *updateStateStorage) changeState(ctx context.Context, userID int64, chan
 	if !found {
 		return errors.New("update state does not exist")
 	}
+	previous := state
 	change(&state)
+	if state == previous {
+		return nil
+	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -96,20 +111,35 @@ func (s *updateStateStorage) SetDateSeq(ctx context.Context, userID int64, date,
 	return s.changeState(ctx, userID, func(v *updates.State) { v.Date = date; v.Seq = seq })
 }
 
-func (s *updateStateStorage) channels(ctx context.Context, userID int64) (map[string]int, error) {
+func (s *updateStateStorage) channels(ctx context.Context, userID int64) (map[int64]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.cachedUser == userID && s.cachedChannels != nil {
+		return s.cachedChannels, nil
+	}
+	values, err := s.loadChannels(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	s.cachedUser, s.cachedChannels = userID, values
+	return values, nil
+}
+
+func (s *updateStateStorage) loadChannels(ctx context.Context, userID int64) (map[int64]int, error) {
 	raw, found, err := s.kv.Get(ctx, channelIndexKey(userID))
 	if err != nil {
 		return nil, err
 	}
 	if !found {
-		return map[string]int{}, nil
+		return map[int64]int{}, nil
 	}
-	var values map[string]int
+	var values map[int64]int
 	if err := json.Unmarshal(raw, &values); err != nil {
 		return nil, fmt.Errorf("decode channel index: %w", err)
 	}
 	if values == nil {
-		values = map[string]int{}
+		values = map[int64]int{}
 	}
 	return values, nil
 }
@@ -121,7 +151,7 @@ func (s *updateStateStorage) GetChannelPts(ctx context.Context, userID, channelI
 	if err != nil {
 		return 0, false, err
 	}
-	pts, found := channels[strconv.FormatInt(channelID, 10)]
+	pts, found := channels[channelID]
 	return pts, found, nil
 }
 
@@ -137,39 +167,47 @@ func (s *updateStateStorage) SetChannelPts(ctx context.Context, userID, channelI
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(pts)
+	key, index := channelStateKey(userID, channelID), channelIndexKey(userID)
+	if writer, ok := s.kv.(channelCheckpointWriter); ok {
+		err = retryStateWrite(ctx, func() error { return writer.SetChannelCheckpoint(ctx, key, index, channelID, pts) })
+		if err == nil {
+			channels[channelID] = pts
+		}
+	} else if err = s.set(ctx, key, json.RawMessage(strconv.Itoa(pts))); err == nil {
+		channels[channelID] = pts
+		var raw []byte
+		raw, err = json.Marshal(channels)
+		if err == nil {
+			err = s.set(ctx, index, raw)
+		}
+	}
 	if err != nil {
-		return err
+		s.cachedChannels = nil
 	}
-	if err := s.set(ctx, channelStateKey(userID, channelID), raw); err != nil {
-		return err
-	}
-	channels[strconv.FormatInt(channelID, 10)] = pts
-	raw, err = json.Marshal(channels)
-	if err != nil {
-		return err
-	}
-	return s.set(ctx, channelIndexKey(userID), raw)
+	return err
 }
 
 func (s *updateStateStorage) ForEachChannels(ctx context.Context, userID int64, f func(context.Context, int64, int) error) error {
 	s.mu.Lock()
 	channels, err := s.channels(ctx, userID)
-	s.mu.Unlock()
 	if err != nil {
-		return err
+		s.mu.Unlock()
+		return fmt.Errorf("invalid channel index: %w", err)
 	}
-	ids := make([]int64, 0, len(channels))
-	for key := range channels {
-		id, err := strconv.ParseInt(key, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid channel index: %w", err)
-		}
-		ids = append(ids, id)
+	// Copy under the lock: callbacks may call GetChannelPts or advance the
+	// checkpoint, but enumeration must observe one consistent snapshot.
+	type checkpoint struct {
+		id  int64
+		pts int
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		if err := f(ctx, id, channels[strconv.FormatInt(id, 10)]); err != nil {
+	entries := make([]checkpoint, 0, len(channels))
+	for id, pts := range channels {
+		entries = append(entries, checkpoint{id, pts})
+	}
+	s.mu.Unlock()
+	slices.SortFunc(entries, func(a, b checkpoint) int { return cmp.Compare(a.id, b.id) })
+	for _, v := range entries {
+		if err := f(ctx, v.id, v.pts); err != nil {
 			return err
 		}
 	}
@@ -178,8 +216,12 @@ func (s *updateStateStorage) ForEachChannels(ctx context.Context, userID int64, 
 
 // set retries SQLite BUSY errors only; the database already has a busy timeout.
 func (s *updateStateStorage) set(ctx context.Context, key string, value json.RawMessage) error {
+	return retryStateWrite(ctx, func() error { return s.kv.Set(ctx, key, value) })
+}
+
+func retryStateWrite(ctx context.Context, write func() error) error {
 	for attempt := 0; ; attempt++ {
-		err := s.kv.Set(ctx, key, value)
+		err := write()
 		var coded interface{ Code() int }
 		if err == nil || attempt == 2 || !errors.As(err, &coded) || coded.Code()&0xff != 5 {
 			return err

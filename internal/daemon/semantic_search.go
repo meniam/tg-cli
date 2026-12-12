@@ -248,13 +248,11 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 }
 
 // semanticModelInfoTTL is how long a search trusts the model name and digest it
-// read from Ollama. Without the cache every search spent two extra Ollama calls
-// (the tag list and a probe embedding), about 35 ms of the 59 ms measured. A
-// model replaced in Ollama is noticed within this time or at the next failed
-// embedding, whichever comes first.
+// read from Ollama. Repeated searches share a tag lookup. A model change is
+// noticed within this time or at the next failed embedding, whichever comes first.
 const semanticModelInfoTTL = time.Minute
 
-// modelInfoCache keeps the last successful answer of Embedder.Info. Failures
+// modelInfoCache keeps the last successful answer of Embedder.Identity. Failures
 // are never cached: the next search asks again.
 type modelInfoCache struct {
 	mu         sync.Mutex
@@ -312,7 +310,7 @@ func (c *modelInfoCache) get(ctx context.Context, e embed.Embedder) (embed.Model
 		flight := &modelInfoLoad{ready: make(chan struct{}), generation: c.generation}
 		c.loading = flight
 		c.mu.Unlock()
-		info, err := e.Info(ctx)
+		info, err := e.Identity(ctx)
 		c.mu.Lock()
 		if err == nil && flight.generation == c.generation {
 			c.info, c.at = info, c.clock()

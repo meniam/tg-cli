@@ -54,6 +54,14 @@ func (s *stateKV) Set(ctx context.Context, key string, value json.RawMessage) er
 	}
 	return db.SetAccountState(ctx, key, value)
 }
+func (s *stateKV) SetChannelCheckpoint(ctx context.Context, key, index string, channelID int64, pts int) error {
+	db, err := s.open()
+	if err != nil {
+		return err
+	}
+	return db.SetChannelCheckpoint(ctx, key, index, channelID, pts)
+}
+
 func (s *stateKV) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

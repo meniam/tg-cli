@@ -243,3 +243,33 @@ func BenchmarkConcurrentIndexSearch(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkIdleVectorRelease measures live Go heap, not process RSS. Timings
+// include the cold reload but exclude the two forced collections used to sample.
+func BenchmarkIdleVectorRelease(b *testing.B) {
+	for _, n := range benchSizes(b) {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			s, err := Open(benchFile(b, n))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			var released int64
+			for b.Loop() {
+				if _, err := s.Snapshot(b.Context(), testModel, testDigest); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				var hot, cold runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&hot)
+				s.ReleaseIdle(0)
+				runtime.GC()
+				runtime.ReadMemStats(&cold)
+				released += int64(hot.HeapAlloc) - int64(cold.HeapAlloc)
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(released)/float64(b.N)/(1<<20), "released-MiB/op")
+		})
+	}
+}

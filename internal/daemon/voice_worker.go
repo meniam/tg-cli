@@ -126,8 +126,7 @@ const (
 	voiceTempDirName = "tmp-voice"
 	// voiceEngineName is the engine name stored with every local text.
 	voiceEngineName = "gigaam-v3"
-	// voiceIdleInterval is how long an idle worker sleeps before it looks at the
-	// queue again, when no signal wakes it earlier.
+	// voiceIdleInterval bounds retries for failed reads and blocked jobs.
 	voiceIdleInterval = time.Minute
 	// voiceBytesPerWavSecond is the size of one second of 16 kHz mono PCM16.
 	voiceBytesPerWavSecond = 32000
@@ -393,9 +392,10 @@ func (w *voiceWorker) pass(ctx context.Context) (time.Duration, bool) {
 	}
 	if !ok {
 		w.manualPending = false
-		// An empty queue ends the pauses: nothing waits for them.
+		// All producers signal wake after commit. Its buffered notification
+		// also covers a job enqueued between this read and idle.
 		w.setPause("", time.Time{})
-		return voiceIdleInterval, false
+		return 0, false
 	}
 	// A worker that runs only for manual jobs leaves every other job queued.
 	if !w.cfg.Enabled && job.Source != store.VoiceSourceManual {

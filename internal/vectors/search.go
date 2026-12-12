@@ -259,6 +259,7 @@ func (s *Store) loadGroup(ctx context.Context, key modelKey) (*group, error) {
 		}
 		s.mu.Lock()
 		if g, ok := s.groups[key]; ok {
+			s.lastRead[key] = s.now()
 			s.mu.Unlock()
 			return g, nil
 		}
@@ -286,6 +287,7 @@ func (s *Store) loadGroup(ctx context.Context, key modelKey) (*group, error) {
 		stale := generation != s.generation
 		if err == nil && !stale {
 			s.groups[key] = g
+			s.lastRead[key] = s.now()
 		}
 		flight.err = err
 		delete(s.loading, key)

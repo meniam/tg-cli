@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 )
 
 // GetAccountState returns the JSON value for key, or found=false when absent.
@@ -31,6 +32,38 @@ func (db *DB) SetAccountState(ctx context.Context, key string, value json.RawMes
 		return fmt.Errorf("set account state: %w", err)
 	}
 	return nil
+}
+
+// SetChannelCheckpoint updates the per-channel cursor and the recovery index
+// in one transaction. SQLite edits the JSON object without sorting and
+// re-encoding every channel in Go. Both keys retain their original format.
+func (db *DB) SetChannelCheckpoint(ctx context.Context, key, index string, channelID int64, pts int) error {
+	tx, err := db.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := db.now().Unix()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO account_state(key,value,updated_at) VALUES(?,?,?)
+ ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, strconv.Itoa(pts), now); err != nil {
+		return fmt.Errorf("save channel checkpoint: %w", err)
+	}
+	field := strconv.FormatInt(channelID, 10)
+	res, err := tx.ExecContext(ctx, `INSERT INTO account_state(key,value,updated_at) VALUES(?,json_object(?,?),?)
+ ON CONFLICT(key) DO UPDATE SET
+ value=json_set(CASE WHEN json_type(account_state.value)='null' THEN '{}' ELSE account_state.value END,?,?),
+ updated_at=excluded.updated_at WHERE json_type(account_state.value) IN ('object','null')`, index, field, pts, now, "$."+field, pts)
+	if err != nil {
+		return fmt.Errorf("save channel index: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("invalid channel index")
+	}
+	return tx.Commit()
 }
 
 // LastAliveAt returns the last saved daemon heartbeat.

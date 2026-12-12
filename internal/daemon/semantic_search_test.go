@@ -46,7 +46,7 @@ type fakeQueryEmbedder struct {
 	texts      []string
 }
 
-func (f *fakeQueryEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
+func (f *fakeQueryEmbedder) Identity(ctx context.Context) (embed.ModelInfo, error) {
 	f.infoCalls++
 	if f.block {
 		<-ctx.Done()
@@ -711,7 +711,7 @@ func TestSemanticSearchForgetsTheModelInfoAfterAnEmbedFailure(t *testing.T) {
 
 type blockingInfoEmbedder struct{ entered chan struct{} }
 
-func (e *blockingInfoEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
+func (e *blockingInfoEmbedder) Identity(ctx context.Context) (embed.ModelInfo, error) {
 	select {
 	case e.entered <- struct{}{}:
 	default:

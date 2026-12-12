@@ -42,6 +42,9 @@ const (
 	aliveInterval    = time.Minute
 )
 
+// An idle index should not pin every embedding for the lifetime of the daemon.
+const vectorIdleTimeout = 15 * time.Minute
+
 // Options configure Run.
 type Options struct {
 	WebCacheRoot  string
@@ -85,8 +88,7 @@ type Options struct {
 	VoiceEngine VoiceEngine
 }
 
-// idleCheckEvery is how often the idle stop looks at the daemon. It is finer
-// than the shortest useful timeout and coarse enough to cost nothing.
+// idleCheckEvery is the retry delay when active work prevents an idle stop.
 const idleCheckEvery = 100 * time.Millisecond
 
 type daemon struct {
@@ -530,19 +532,26 @@ func Run(ctx context.Context, opts Options) error {
 // watchIdle cancels the daemon when it has been without a request for longer
 // than idle and no request is in flight.
 func watchIdle(ctx context.Context, cancel context.CancelFunc, log *slog.Logger, d *daemon, idle time.Duration) {
-	ticker := time.NewTicker(idleCheckEvery)
-	defer ticker.Stop()
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			// A request in flight is work that must finish, whatever its age.
-			if d.inFlight.Load() > 0 || d.hub.Subscribers() > 0 || d.sync != nil && d.sync.hasActive() || d.full != nil && d.full.hasActive() || d.voice != nil && d.voice.busy() {
+		case <-timer.C:
+			last := time.Unix(0, d.lastActivity.Load())
+			if left := time.Until(last.Add(idle)); left > 0 {
+				timer.Reset(left)
 				continue
 			}
-			last := time.Unix(0, d.lastActivity.Load())
-			if now.Sub(last) < idle {
+			// A request in flight is work that must finish, whatever its age.
+			if d.inFlight.Load() > 0 || d.hub.Subscribers() > 0 || d.sync != nil && d.sync.hasActive() || d.full != nil && d.full.hasActive() || d.voice != nil && d.voice.busy() {
+				timer.Reset(idleCheckEvery)
+				continue
+			}
+			// A short request may have finished while checking background work.
+			if d.lastActivity.Load() != last.UnixNano() {
+				timer.Reset(idleCheckEvery)
 				continue
 			}
 			log.Info("daemon idle, stopping", "idle", idle.String())
@@ -1048,6 +1057,9 @@ func (d *daemon) runAlive(ctx context.Context, clock historySyncClock) {
 			timer.Stop()
 			return
 		case <-timer.C():
+			if d.vectors != nil {
+				d.vectors.ReleaseIdle(vectorIdleTimeout)
+			}
 			d.writeAlive(ctx, clock.Now())
 		}
 	}

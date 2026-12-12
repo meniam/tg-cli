@@ -337,7 +337,7 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 	if policy.Closed() {
 		return outcome{state: rpc.SemanticIndexError, reason: "the access policy could not be read"}
 	}
-	info, err := d.embedder.Info(ctx)
+	info, err := d.embedder.Identity(ctx)
 	if err != nil {
 		return x.failure(ctx, "model info", err)
 	}
