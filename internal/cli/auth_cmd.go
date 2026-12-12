@@ -218,6 +218,12 @@ func (a *app) authLogin(cmd *cobra.Command, _ []string) error {
 	step := func(method string, params any) (rpc.AuthResult, error) {
 		var res rpc.AuthResult
 		err := a.call(ctx, cmd, c, method, params, &res)
+		if err != nil && ctx.Err() != nil && !noInput {
+			switch method {
+			case rpc.MethodAuthWait, rpc.MethodAuthCode, rpc.MethodAuthPassword, rpc.MethodAuthResend:
+				a.cancelLogin(c)
+			}
+		}
 		return res, err
 	}
 

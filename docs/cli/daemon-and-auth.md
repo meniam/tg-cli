@@ -424,7 +424,7 @@ With `--no-input`, specify `--phone` or `--qr`. Submit the code with `tg auth co
 2. QR login (`--qr`). No code is needed. The command draws a QR code on stderr (and prints its URL; `NO_COLOR` turns the colors off, `--quiet` hides the drawing). Scan it in the Telegram app of a logged-in device: Settings, Devices, Link Desktop Device. The code refreshes by itself.
 3. On success the command prints the result and the progress line `Logged in as ...` on stderr.
 
-Ctrl-C at a prompt ends the login and cancels it in the Daemon (exit code 1, `interrupted, the login was canceled`). An input that cannot be read is exit code 2.
+Ctrl-C at a prompt ends the login and cancels it in the Daemon (exit code 1, `interrupted, the login was canceled`). During interactive login, Ctrl-C also cancels the Daemon login while waiting for QR confirmation or a login step. An input that cannot be read is exit code 2.
 
 **Example.**
 
