@@ -205,6 +205,9 @@ func (c *Client) write(ctx context.Context, req Request) error {
 		close(finished)
 	})
 	err := c.w.write(req)
+	if err != nil {
+		_ = c.Close()
+	}
 	if !stop() {
 		<-finished
 	}
