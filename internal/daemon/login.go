@@ -196,8 +196,9 @@ func (m *loginManager) resend(ctx context.Context) (rpc.AuthResult, error) {
 	m.mu.Lock()
 	f := m.flow
 	if f == nil || f.state != rpc.AuthCodeRequired {
+		state := m.stateLocked()
 		m.mu.Unlock()
-		return rpc.AuthResult{}, rpc.NewError(rpc.CodeLoginState, "login is not waiting for the code; the current state is "+m.stateLocked())
+		return rpc.AuthResult{}, rpc.NewError(rpc.CodeLoginState, "login is not waiting for the code; the current state is "+state)
 	}
 	f.state = ""
 	select {
@@ -228,8 +229,9 @@ func (m *loginManager) provide(ctx context.Context, want string, channel func(*l
 	m.mu.Lock()
 	f := m.flow
 	if f == nil || f.state != want {
+		state := m.stateLocked()
 		m.mu.Unlock()
-		return rpc.AuthResult{}, rpc.NewError(rpc.CodeLoginState, "login is not waiting for this step; the current state is "+m.stateLocked())
+		return rpc.AuthResult{}, rpc.NewError(rpc.CodeLoginState, "login is not waiting for this step; the current state is "+state)
 	}
 	f.state = "" // the value is being delivered; a second submit is rejected
 	// Drop a stale event so wait sees only what follows this step.
