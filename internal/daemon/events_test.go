@@ -581,3 +581,34 @@ func TestDeletedSenderMarksStoredMessages(t *testing.T) {
 		}
 	}
 }
+
+type stoppedReplayClient struct {
+	*fakeTelegram
+	calls int
+}
+
+func (f *stoppedReplayClient) Self(context.Context) (*rpc.User, error) {
+	f.calls++
+	return nil, errors.New("old client stopped")
+}
+
+func TestSubscribeAfterReplacementUsesCurrentClient(t *testing.T) {
+	d, _, _, _ := accessTestDaemon(t)
+	old := &stoppedReplayClient{fakeTelegram: newFake()}
+	current := newFake()
+	close(old.ready)
+	close(current.ready)
+	current.user = &rpc.User{ID: 42}
+	d.opts.Telegram = old
+	d.opts.NewTelegram = func(context.Context, TelegramConfig) (Telegram, error) { return current, nil }
+	d.admission.unblock(current)
+	_, err := d.replayEvents(context.Background(), rpc.SubscribeParams{})
+	if old.calls != 0 || err != nil {
+		t.Fatalf("old client calls=%d, replay error=%v", old.calls, err)
+	}
+	select {
+	case <-d.admission.block():
+	default:
+		t.Fatal("replay retained client lease")
+	}
+}
