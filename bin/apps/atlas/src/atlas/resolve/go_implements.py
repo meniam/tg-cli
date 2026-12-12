@@ -3,7 +3,7 @@
 В Go реализация неявна, в коде нет строки ``implements``, которую можно разобрать.
 Метод совпадает, если равны имя и форма сигнатуры: типы параметров и результатов без имён
 и пакетных префиксов (``meta.sig``). Типы не разрешаются до объявления, поэтому ребро
-помечено ``heuristic`` и пересчитывается на каждой синхронизации целиком. Если у метода
+помечено ``heuristic`` и пересчитывается при изменениях в графе Go. Если у метода
 формы нет (файл разобран старой версией), сравниваются только имена.
 
 Чтобы не плодить ложные связи, берутся только интерфейсы, чей набор методов известен
@@ -51,28 +51,61 @@ def rebuild(store: Store) -> int:
         return posixpath.dirname(node.path), packages.get(node.path, "")
 
     own: dict[tuple[_Package, str], dict[str, str | None]] = defaultdict(dict)
+    fields: dict[tuple[_Package, str], set[str]] = defaultdict(set)
     for node in nodes:
-        if node.kind == "method":
-            owner = node.qualified_name.split(".", 1)[0]
+        if (
+            node.kind not in {"method", "property"}
+            or scopes.get(node.file_id) == "test"
+        ):
+            continue
+        owner = node.qualified_name.split(".", 1)[0]
+        if node.kind == "property":
+            fields[(package_of(node), owner)].add(node.name)
+        else:
             own[(package_of(node), owner)].setdefault(node.name, node.meta.get("sig"))
 
     by_id = {n.id: n for n in nodes}
 
-    def methods_of(node: NodeRow, depth: int = 0) -> dict[str, str | None]:
-        """Методы типа и встроенных в него типов; ближайшее объявление побеждает."""
-        found = dict(own.get((package_of(node), node.qualified_name), {}))
-        if depth >= _MAX_DEPTH:
-            return found
-        for target_id in embedded.get(node.id, ()):
-            target = by_id.get(target_id)
-            if target is not None:
-                for name, shape in methods_of(target, depth + 1).items():
-                    found.setdefault(name, shape)
-        return found
+    def methods_of(node: NodeRow) -> dict[str, str | None]:
+        """Обход в ширину: ближайший метод побеждает, конкурирующие поля его скрывают."""
+        found: dict[str, str | None] = {}
+        hidden: set[str] = set()
+        visited: set[int] = set()
+        level = {node.id: False}
+        interface = node.kind == "interface"
+        # WHY: встроенные типы образуют граф. Раскрытие каждого пути отдельно даёт
+        # экспоненциальный рост даже для нескольких десятков типов.
+        for _ in range(_MAX_DEPTH + 1):
+            following: dict[int, bool] = {}
+            methods: dict[str, str | None] = {}
+            visited.update(level)
+            for ident, multiple in level.items():
+                current = by_id[ident]
+                if interface and _has_open_embedding(current, embedded):
+                    return {}
+                key = (package_of(current), current.qualified_name)
+                hidden.update(fields.get(key, ()))
+                for name, shape in own.get(key, {}).items():
+                    if name in found or name in hidden:
+                        continue
+                    if not interface and (multiple or name in methods):
+                        hidden.add(name)
+                    else:
+                        methods[name] = shape
+                for target in embedded.get(ident, ()):
+                    if target in by_id and target not in visited:
+                        following[target] = multiple or target in following
+            found.update(
+                (name, shape) for name, shape in methods.items() if name not in hidden
+            )
+            if not following:
+                return found
+            level = following
+        return {} if interface else found
 
     interfaces: list[tuple[NodeRow, dict[str, str | None]]] = []
     for node in nodes:
-        if node.kind != "interface" or _has_open_embedding(node, embedded):
+        if node.kind != "interface":
             continue
         wanted = methods_of(node)
         if wanted:

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from atlas.errors import AtlasError, ExitCode
 from atlas.model import FileExtract, Node, RefStatus
 from atlas.records import FileRow as FileRow
 from atlas.records import NodeRow as NodeRow
@@ -57,7 +58,7 @@ class Store:
         self._db = connection
 
     @classmethod
-    def open(cls, path: Path) -> Store:
+    def open(cls, path: Path, *, read_only: bool = False) -> Store:
         """Открыть базу, создав её при необходимости.
 
         База с другой версией схемы пересоздаётся: индекс — производные данные, миграции
@@ -66,11 +67,37 @@ class Store:
         Returns:
             Открытое хранилище с текущей схемой.
 
+        Raises:
+            AtlasError: Индекс нельзя читать без пересборки или путь небезопасен.
         """
+        if any(
+            Path(f"{path}{suffix}").is_symlink()
+            for suffix in ("", "-wal", "-shm", "-journal")
+        ):
+            raise AtlasError(f"Index files must not be symbolic links: {path}")
+        if read_only:
+            if not path.exists():
+                # WHY: status --no-sync до первой сборки показывает пустой индекс без записи на диск.
+                connection = sqlite3.connect(":memory:", isolation_level=None)
+                connection.executescript(_SCHEMA_SQL)
+            else:
+                connection = sqlite3.connect(
+                    f"{path.absolute().as_uri()}?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                )
+                if cls._schema_version(connection) != SCHEMA_VERSION:
+                    connection.close()
+                    raise AtlasError(
+                        "Index needs a rebuild. Run atlas sync", ExitCode.NO_INDEX
+                    )
+            return cls(connection)
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = cls._connect(path)
         version = cls._schema_version(connection)
-        if version not in {None, SCHEMA_VERSION}:
+        if version == SCHEMA_VERSION:
+            return cls(connection)
+        if version is not None:
             connection.close()
             for suffix in ("", "-wal", "-shm"):
                 Path(f"{path}{suffix}").unlink(missing_ok=True)
@@ -107,8 +134,7 @@ class Store:
         return None if row is None else str(row[0])
 
     def close(self) -> None:
-        """Закрыть соединение; журнал WAL сливается в базу и усекается."""
-        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        """Закрыть соединение. SQLite сам объединит WAL с базой после последнего читателя."""
         self._db.close()
 
     @contextmanager
@@ -377,6 +403,11 @@ class Store:
                 _ref_row(row)
                 for row in self._db.execute(f"{_REF_SELECT} ORDER BY r.id")
             ]
+        ids, _ = self.ref_ids_to_resolve(keys)
+        return self.refs_by_id(ids)
+
+    def ref_ids_to_resolve(self, keys: Iterable[str]) -> tuple[list[int], set[str]]:
+        """Зафиксировать состав работы до смены статусов, оставив контексты в SQLite."""
         self._db.execute(
             "CREATE TEMP TABLE IF NOT EXISTS changed_keys (key TEXT PRIMARY KEY)"
         )
@@ -385,9 +416,23 @@ class Store:
             "INSERT OR IGNORE INTO changed_keys VALUES (?)", ((key,) for key in keys)
         )
         rows = self._db.execute(
-            f"{_REF_SELECT} WHERE r.status = 'pending' OR r.file_id IN ("  # noqa: S608  # подставляется постоянный SELECT; ключи идут параметрами
-            "SELECT d.file_id FROM resolution_dependencies d JOIN changed_keys k ON k.key=d.key) "
+            "SELECT r.id, f.language FROM refs r JOIN files f ON f.id = r.file_id "
+            "WHERE r.status = 'pending' OR r.file_id IN ("
+            "SELECT file_id FROM resolution_dependencies WHERE key IN (SELECT key FROM changed_keys)) "
             "ORDER BY r.id"
+        )
+        ids: list[int] = []
+        languages: set[str] = set()
+        for ref_id, language in rows:
+            ids.append(ref_id)
+            languages.add(language)
+        return ids, languages
+
+    def refs_by_id(self, ids: list[int]) -> list[RefRow]:
+        """Загрузить порцию ссылок в порядке записи."""
+        rows = self._db.execute(
+            f"{_REF_SELECT} WHERE r.id IN (SELECT value FROM json_each(?)) ORDER BY r.id",  # noqa: S608  # постоянный SELECT, список передаётся параметром
+            (json.dumps(ids),),
         )
         return [_ref_row(row) for row in rows]
 
@@ -409,6 +454,20 @@ class Store:
     def all_nodes(self) -> list[NodeRow]:
         """Снимок символов для вычислений без дальнейшего доступа к SQLite."""
         return self._nodes("1", ())
+
+    def resolution_nodes(self, languages: set[str] | None = None) -> Iterator[NodeRow]:
+        """Узлы затронутых языков и файловые цели межъязыковых ссылок."""
+        # WHY: Markdown и Ansible ссылаются на файлы других языков. JS может
+        # импортировать ресурс. Для этих целей нужны только файловые узлы.
+        if languages is None:
+            return self._iter_nodes("1", ())
+        include_files = bool(
+            languages & {"markdown", "ansible", "typescript", "tsx", "javascript"}
+        )
+        where = "language IN (SELECT value FROM json_each(?))"
+        if include_files:
+            where += " OR kind = 'file'"
+        return self._iter_nodes(where, (json.dumps(sorted(languages)),))
 
     def nodes_of_language(self, language: str) -> list[NodeRow]:
         """Узлы одного языка для вычислений поверх всего пакета или проекта."""
@@ -554,11 +613,14 @@ class Store:
         return {str(row[0]) for row in self._db.execute("SELECT path FROM files")}
 
     def _nodes(self, where: str, params: Sequence[Any]) -> list[NodeRow]:
+        return list(self._iter_nodes(where, params))
+
+    def _iter_nodes(self, where: str, params: Sequence[Any]) -> Iterator[NodeRow]:
         rows = self._db.execute(
             f"SELECT {_NODE_COLUMNS} FROM nodes WHERE {where} ORDER BY path, start_line, id",  # noqa: S608  # where — литерал вызывающего
             params,
         )
-        return [_node_row(row) for row in rows]
+        return map(_node_row, rows)
 
 
 def _node_values(node: Node, file_id: int, codebase: str) -> tuple[Any, ...]:

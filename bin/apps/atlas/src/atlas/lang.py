@@ -305,6 +305,27 @@ def stem(word: str) -> str:
     return base
 
 
+def spellings(base: str) -> list[str]:
+    """Варианты написания для индекса, в котором различаются «е» и «ё»."""
+    if len(base) > 40 or ("е" not in base and "ё" not in base):
+        return []
+    folded = base.replace("ё", "е")
+    forms = [folded]
+    # WHY: у коротких слов «ёлки» и «ёлка» основа короче порога префикса.
+    # Добавляем целую форму, чтобы не расширять поиск до любого слова на «ёлк».
+    if len(folded) == _MIN_STEM and folded.endswith("ки"):
+        forms.append(folded[:-1] + "а")
+    # Меняем одну букву за раз, чтобы число вариантов росло линейно.
+    variants = [form for form in forms if form != base]
+    for form in forms:
+        for i, char in enumerate(form):
+            if char == "е":
+                variant = form[:i] + "ё" + form[i + 1 :]
+                if variant != base:
+                    variants.append(variant)
+    return variants
+
+
 def english(word: str, stem_value: str) -> tuple[str, ...]:
     """Английские слова из кода для русского слова; пусто, если термина нет.
 

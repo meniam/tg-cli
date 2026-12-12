@@ -124,7 +124,7 @@ def compile_path(path: str) -> tuple[_Segment, ...]:
             pattern += f"(?:{requirement})" if requirement else "[^/]+"
             cursor = placeholder.end()
         pattern += re.escape(raw[cursor:])
-        segments.append(_Segment("param", raw, re.compile(pattern)))
+        segments.append(_Segment("param", raw, _compile_pattern(pattern)))
     # WHY: у Symfony необязателен только хвост из необязательных параметров; такой же
     # параметр перед обязательным сегментом обязателен.
     trailing = True
@@ -157,62 +157,76 @@ def _split(path: str) -> list[str]:
 def _requirement(requirement: str | None) -> re.Pattern[str]:
     if not requirement:
         return re.compile(r"[^/]+")
+    return _compile_pattern(f"(?:{requirement.strip('^$')})")
+
+
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
     try:
-        return re.compile(f"(?:{requirement.strip('^$')})")
-    except re.error:
+        return re.compile(pattern)
+    except re.error, OverflowError, RecursionError:
         return re.compile(r"[^/]+")
 
 
 def match(route: tuple[_Segment, ...], path: str) -> Match | None:
     """Совпадение пути запроса с шаблоном или ``None``."""
-    parts = tuple(part for part in normalize(path).strip("/").split("/") if part)
-    return _match(route, parts, 0, 0)
+    return match_parts(route, split_path(path))
 
 
-def _match(
-    route: tuple[_Segment, ...], parts: tuple[str, ...], i: int, j: int
-) -> Match | None:
-    if i == len(route):
-        return Match(0, CONFIDENCE_STATIC) if j == len(parts) else None
-    segment = route[i]
-    if segment.kind == "rest":
-        best: Match | None = None
-        for count in range(segment.minimum, len(parts) - j + 1):
-            rest = _match(route, parts, i + 1, j + count)
-            if rest is not None and (best is None or rest.score > best.score):
-                best = rest
-        return (
-            None
-            if best is None
-            else Match(best.score, min(best.confidence, CONFIDENCE_CATCH_ALL))
-        )
-    skipped = _match(route, parts, i + 1, j) if segment.optional else None
-    if j == len(parts):
-        return skipped
-    part = parts[j]
-    wildcard = "{}" in part
-    if segment.kind == "static":
-        if part == segment.text:
-            weight, confidence = _STATIC, CONFIDENCE_STATIC
-        elif wildcard:
-            weight, confidence = _WILDCARD, CONFIDENCE_WILDCARD
-        else:
-            return skipped
-    elif wildcard or (
-        segment.pattern is not None and segment.pattern.fullmatch(part) is not None
-    ):
-        weight, confidence = _PARAM, CONFIDENCE_PARAM
-    else:
-        return skipped
-    rest = _match(route, parts, i + 1, j + 1)
-    taken = (
-        None
-        if rest is None
-        else Match(rest.score + weight, min(rest.confidence, confidence))
-    )
-    if taken is None or (skipped is not None and skipped.score > taken.score):
-        return skipped
-    return taken
+def split_path(path: str) -> tuple[str, ...]:
+    """Сегменты запроса без пустых частей между повторяющимися слэшами."""
+    return tuple(part for part in path.split("/") if part)
+
+
+def match_parts(route: tuple[_Segment, ...], parts: tuple[str, ...]) -> Match | None:
+    """Сопоставить уже разобранный путь со следующим кандидатом моста."""
+    # WHY: перебор длин catch-all и пропусков необязательных параметров
+    # повторял один и тот же хвост экспоненциально. Храним лучшее совпадение
+    # хвоста для каждой возможной позиции в пути запроса.
+    suffixes = {len(parts): Match(0, CONFIDENCE_STATIC)}
+    for segment in reversed(route):
+        if segment.kind == "rest":
+            suffixes = _rest(suffixes, segment.minimum)
+            continue
+        found = suffixes.copy() if segment.optional else {}
+        for end, suffix in suffixes.items():
+            if end == 0:
+                continue
+            start = end - 1
+            part = parts[start]
+            if segment.kind == "static":
+                if part == segment.text:
+                    weight, confidence = _STATIC, CONFIDENCE_STATIC
+                elif "{}" in part:
+                    weight, confidence = _WILDCARD, CONFIDENCE_WILDCARD
+                else:
+                    continue
+            elif "{}" in part or (
+                segment.pattern is not None
+                and segment.pattern.fullmatch(part) is not None
+            ):
+                weight, confidence = _PARAM, CONFIDENCE_PARAM
+            else:
+                continue
+            score = suffix.score + weight
+            if start not in found or found[start].score <= score:
+                found[start] = Match(score, min(suffix.confidence, confidence))
+        if not found:
+            return None
+        suffixes = found
+    return suffixes.get(0)
+
+
+def _rest(suffixes: dict[int, Match], minimum: int) -> dict[int, Match]:
+    """Catch-all берёт любое число сегментов до лучшего подходящего хвоста."""
+    found: dict[int, Match] = {}
+    best: Match | None = None
+    for end in range(max(suffixes, default=-1), minimum - 1, -1):
+        suffix = suffixes.get(end)
+        if suffix is not None and (best is None or suffix.score >= best.score):
+            best = Match(suffix.score, min(suffix.confidence, CONFIDENCE_CATCH_ALL))
+        if best is not None:
+            found[end - minimum] = best
+    return found
 
 
 def allows(methods: tuple[str, ...], method: str) -> bool:

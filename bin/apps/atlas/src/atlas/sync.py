@@ -10,23 +10,17 @@ import json
 import os
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import astuple, dataclass, field, replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
+lazy from concurrent.futures import ProcessPoolExecutor
 
-from atlas.frameworks import layer
-from atlas.generated import is_generated
 from atlas.model import FileExtract, Language, Node, NodeKind, RefStatus, node_id
-from atlas.parse import ansible, chunks, ecmascript, go, php, python
 from atlas.progress import Progress
 from atlas.records import NodeRow
-from atlas.resolve import go_implements, implementations
-from atlas.resolve.index import node_keys
-from atlas.resolve.inputs import ResolutionInputs, read_inputs
-from atlas.resolve.resolver import Resolver
 from atlas.scan import (
     Classifier,
     ScannedFile,
@@ -34,18 +28,34 @@ from atlas.scan import (
     git_changed_between,
     git_state,
     git_untracked,
+    read_source,
     scan,
 )
 from atlas.store.db import FileRow, RefRow, Store, dumps
+lazy from atlas.frameworks import layer, nextjs
+lazy from atlas.generated import is_generated
+lazy from atlas.parse import ansible, chunks, ecmascript, go, php, python
+lazy from atlas.resolve import go_implements, implementations
+lazy from atlas.resolve.common import MAX_CANDIDATES
+lazy from atlas.resolve.index import node_keys
+lazy from atlas.resolve.inputs import ResolutionInputs, read_inputs
+lazy from atlas.resolve.modules import module_keys
+lazy from atlas.resolve.resolver import Resolver
+lazy from atlas.store.symbols import SymbolSelection
 
 if TYPE_CHECKING:
     from atlas.config import Config
+    from atlas.model import Ref
     from atlas.resolve.common import Resolution
 
 type ResolverFactory = Callable[
     [Iterable[NodeRow], set[str], ResolutionInputs], Resolver
 ]
 
+_SELECTIVE_LIMIT = 1024
+_MAX_LOOKUP_ROUNDS = 12
+_JS = frozenset({"typescript", "tsx", "javascript"})
+_INTERFACES = _JS | {"go", "php"}
 LOCK_TIMEOUT_SECONDS = 2.0
 PARALLEL_THRESHOLD = 64
 PROGRESS_THRESHOLD = 200
@@ -103,6 +113,8 @@ def write_lock(config: Config, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterato
     """Блокировка записи; ``False``, если её держит другой процесс дольше ``timeout``."""
     config.index_dir.mkdir(parents=True, exist_ok=True)
     _ensure_gitignore(config)
+    if config.lock_path.is_symlink():
+        raise OSError(f"Lock file must not be a symbolic link: {config.lock_path}")
     with config.lock_path.open("a+") as handle:
         deadline = time.monotonic() + timeout
         while not _try_lock(handle):
@@ -150,25 +162,28 @@ def synchronize(
         progress.advance(changes.scanned)
         progress.finish()
     candidates, removed, known = changes.candidates, changes.removed, changes.known
-    input_dirs: dict[str, int | None] = (
-        {} if changes.replace_dirs else dict(store.dirs())
-    )
+    input_dirs = changes.input_dirs
     input_dirs.update(changes.dirs)
     previous_inputs = json.loads(store.get_meta("input_directories") or "{}")
     inputs = read_inputs(config.root, input_dirs, previous_inputs)
     markers = json.dumps(inputs.markers)
     if not rebuild and store.get_meta("codebase_markers") != markers:
         return synchronize(config, store, resolver_factory=resolver_factory, full=True)
-    inputs_changed = store.get_meta("resolution_inputs") != inputs.digest
+    module_changes = inputs.changed_modules(store.get_meta("resolution_inputs"))
     bases = layer.codebases(inputs.markers)
-    framework_inputs = layer.input_digest(config.root, bases)
-    frameworks_changed = store.get_meta("framework_inputs") != framework_inputs
+    php_inputs, js_inputs = layer.input_digests(config, bases, store)
+    bridge_config = dumps(
+        ([astuple(b) for b in config.http_bridges], config.http_wrappers)
+    )
+    php_changed = rebuild or store.get_meta("symfony_inputs") != php_inputs
+    js_changed = rebuild or store.get_meta("nextjs_inputs") != js_inputs
+    bridge_changed = store.get_meta("bridge_config") != bridge_config
     if (
         not candidates
         and not removed
         and not rebuild
-        and not inputs_changed
-        and not frameworks_changed
+        and not module_changes
+        and not (php_changed or js_changed or bridge_changed)
     ):
         if changes.state_changed(store) or previous_inputs != inputs.directories:
             with store.transaction():
@@ -178,56 +193,95 @@ def synchronize(
     if len(candidates) > PROGRESS_THRESHOLD:
         progress = _enable(progress)
 
-    progress.start("parse", len(candidates))
-    changed: list[_Parsed] = []
-    touched: list[tuple[int, ScannedFile]] = []
-    for item, (sha, extract) in zip(
-        candidates, _parse_all(config.root, candidates, known), strict=True
-    ):
-        row = known.get(item.path)
-        if row is not None and row.sha256 == sha:
-            touched.append((row.id, item))
-        elif extract is not None:
-            changed.append(_Parsed(item, sha, extract))
-        progress.advance()
-    progress.finish()
+    if rebuild:
+        languages = {str(item.language) for item in candidates}
+        synced_files = len(candidates)
+    else:
+        progress.start("parse", len(candidates))
+        changed: list[_Parsed] = []
+        touched: list[tuple[int, ScannedFile]] = []
+        for item, (sha, extract) in zip(
+            candidates, _parse_all(config.root, candidates, known), strict=True
+        ):
+            row = known.get(item.path)
+            if row is not None and row.sha256 == sha:
+                touched.append((row.id, item))
+            elif extract is not None:
+                changed.append(_Parsed(item, sha, extract))
+            progress.advance()
+        progress.finish()
 
+        languages = {str(p.item.language) for p in changed} | {
+            known[path].language for path in removed
+        }
+        synced_files = len(changed)
+    affected = set(languages)
     with store.transaction():
         if rebuild:
-            resolved = _write_full(store, changed, progress, resolver_factory, inputs)
+            resolved = _write_full(
+                store, config.root, candidates, progress, resolver_factory, inputs
+            )
         else:
             old_ids = [known[p.item.path].id for p in changed if p.item.path in known]
             old_ids += [known[path].id for path in removed]
-            resolved = _write_incremental(
+            if languages & _JS:
+                js_changed |= any(
+                    nextjs.is_route_source(p.item.codebase, p.item.path)
+                    for p in changed
+                    if p.item.language in _JS
+                ) or any(
+                    nextjs.is_route_source(known[path].codebase, path)
+                    for path in removed
+                    if known[path].language in _JS
+                )
+                # WHY: при удалении последнего вызова его уже нет в новом разборе.
+                bridge_changed |= any(p.extract.http_calls for p in changed) or bool(
+                    store.execute(
+                        "SELECT 1 FROM http_calls WHERE file_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                        (dumps(old_ids),),
+                    ).fetchone()
+                )
+            moved = [
+                *removed,
+                *(p.item.path for p in changed if p.item.path not in known),
+            ]
+            resolved, resolved_languages = _write_incremental(
                 store,
                 changed,
                 touched,
                 old_ids,
+                moved,
                 progress,
                 resolver_factory,
                 inputs,
-                inputs_changed,
+                module_changes,
             )
-        if changed or removed or rebuild or inputs_changed:
+            affected.update(resolved_languages)
+        if affected & _JS:
+            affected.update(_JS)
+        if affected & _INTERFACES:
             progress.start("implementations", 0)
-            progress.advance(go_implements.rebuild(store))
-            progress.advance(implementations.rebuild(store))
+            if "go" in affected:
+                progress.advance(go_implements.rebuild(store))
+            progress.advance(implementations.rebuild(store, affected & _INTERFACES))
             progress.finish()
-        if changed or removed or rebuild or inputs_changed or frameworks_changed:
+        php_changed |= "php" in languages
+        if php_changed or js_changed or bridge_changed:
             progress.start("frameworks", 0)
-            built = layer.rebuild(store, config, bases)
+            built = layer.rebuild(store, config, bases, php=php_changed, js=js_changed)
             progress.advance(built.routes)
             progress.finish()
             store.set_meta("frameworks", built.as_meta())
+            store.set_meta("nextjs_inputs", js_inputs)
+            store.set_meta("bridge_config", bridge_config)
         changes.save(store)
-        store.set_meta("framework_inputs", framework_inputs)
         store.set_meta("input_directories", json.dumps(inputs.directories))
         store.set_meta("resolution_inputs", inputs.digest)
         store.set_meta("codebase_markers", markers)
         store.set_meta("paths_hash", config.paths_hash)
         store.set_meta("synced_at", str(int(time.time())))
     return SyncReport(
-        synced_files=len(changed),
+        synced_files=synced_files,
         removed_files=len(removed),
         resolved_refs=resolved,
         duration_ms=_elapsed(started),
@@ -263,6 +317,7 @@ class _Changes:
     replace_dirs: bool
     # Строки индекса по путям из candidates и removed; быстрая проверка читает только их.
     known: dict[str, FileRow]
+    input_dirs: dict[str, int | None] = field(default_factory=dict)
 
     def state_changed(self, store: Store) -> bool:
         """Нужно ли записать новое состояние, хотя индекс не изменился."""
@@ -357,6 +412,12 @@ def _git_changes(
         return None
     last_dirty = set(_json_list(store.get_meta("git_dirty")))
     last_untracked = set(_json_list(store.get_meta("git_untracked")))
+    # WHY: правка правил меняет состав индекса даже без изменения mtime каталогов.
+    if any(
+        p.rpartition("/")[2] == ".gitignore"
+        for p in committed | state.dirty | last_dirty
+    ):
+        return None
 
     stored_dirs = store.dirs()
     changed_dirs: dict[str, int | None] = {}
@@ -375,7 +436,7 @@ def _git_changes(
     if fresh or new_dirs:
         specs = [*fresh, *(f"{d}/" for d in new_dirs)]
         found = git_untracked(config.root, specs)
-        if found is None:
+        if found is None or any(p.rpartition("/")[2] == ".gitignore" for p in found):
             return None
         new_untracked = found
 
@@ -425,6 +486,7 @@ def _git_changes(
         dirs=changed_dirs,
         replace_dirs=False,
         known=known,
+        input_dirs=dict(stored_dirs),
     )
 
 
@@ -484,7 +546,8 @@ def _insert(
 
 def _write_full(
     store: Store,
-    changed: list[_Parsed],
+    root: Path,
+    candidates: list[ScannedFile],
     progress: Progress,
     resolver_factory: ResolverFactory,
     inputs: ResolutionInputs,
@@ -497,23 +560,38 @@ def _write_full(
     Returns:
         Число записанных разрешённых рёбер.
 
+    Raises:
+        RuntimeError: Разбор пропустил файл без сохранённого хеша.
     """
     store.drop_bulk_indexes()
     store.delete_all()
-    progress.start("write", len(changed))
-    written: list[tuple[_Parsed, int, dict[str, int]]] = []
-    for parsed in changed:
-        file_id, ids = _insert(store, parsed, with_refs=False)
-        written.append((parsed, file_id, ids))
+    # WHY: хранение всех результатов разбора одновременно дублирует тексты,
+    # узлы и рёбра в момент создания снимка. До разрешения доживают только ссылки.
+    progress.start("parse", len(candidates))
+    written: deque[tuple[ScannedFile, int, dict[str, int], tuple[Ref, ...]]] = deque()
+    write_time = 0.0
+    total_refs = 0
+    for item, (sha, extract) in zip(
+        candidates, _parse_all(root, candidates, {}), strict=True
+    ):
+        if extract is None:
+            raise RuntimeError(f"No extract for {item.path} on full rebuild")
+        start = time.monotonic()
+        file_id, ids = _insert(store, _Parsed(item, sha, extract), with_refs=False)
+        if extract.refs:
+            written.append((item, file_id, ids, extract.refs))
+            total_refs += len(extract.refs)
+        write_time += time.monotonic() - start
         progress.advance()
-    progress.finish()
+    progress.finish(split=("write", write_time))
 
-    paths = {p.item.path for p in changed}
-    resolver = resolver_factory(store.all_nodes(), paths, inputs)
-    progress.start("resolve", sum(len(p.extract.refs) for p in changed))
+    paths = {item.path for item in candidates}
+    resolver = resolver_factory(store.resolution_nodes(), paths, inputs)
+    progress.start("resolve", total_refs)
     batch = _Batch(store, full=True)
-    for parsed, file_id, ids in written:
-        for ref in parsed.extract.refs:
+    while written:
+        item, file_id, ids, refs = written.popleft()
+        for ref in refs:
             source = ids.get(ref.source)
             if source is None:
                 continue
@@ -521,7 +599,7 @@ def _write_full(
                 id=0,
                 source=source,
                 file_id=file_id,
-                path=parsed.item.path,
+                path=item.path,
                 name=ref.name,
                 kind=ref.kind,
                 line=ref.line,
@@ -530,8 +608,8 @@ def _write_full(
                 status=RefStatus.PENDING,
                 target=None,
             )
-            batch.add(row, ref.name_tail, resolver.resolve(row, parsed.item.language))
-        progress.advance(len(parsed.extract.refs))
+            batch.add(row, ref.name_tail, resolver.resolve(row, item.language))
+        progress.advance(len(refs))
     batch.flush()
     store.save_dependencies(resolver.index.dependencies)
     progress.finish()
@@ -542,55 +620,163 @@ def _write_full(
     return batch.edges
 
 
+def _change_keys(store: Store, file_ids: list[int]) -> set[str]:
+    """Какие запросы к символам могли изменить ответ до или после замены файлов."""
+    keys: set[str] = set()
+    methods: set[tuple[str, str, str, str]] = set()
+    for node in store.nodes_in_files(file_ids):
+        current = node_keys(node)
+        if node.kind == "method" and node.language in {"php", "python", "go"}:
+            current.remove(f"name:{node.codebase}:{node.name}")
+            methods.add((node.name, node.codebase, node.language, node.path))
+        keys.update(current)
+    if methods:
+        # WHY: если раньше по пути есть уже MAX_CANDIDATES методов, ответ
+        # по короткому имени остаётся ambiguous с теми же первыми кандидатами.
+        # Полное имя и путь всё равно проверяются. Оба снимка проверяем отдельно.
+        rows = store.execute(
+            "WITH methods AS (SELECT value->>0 AS name, value->>1 AS base, "
+            "value->>2 AS lang, value->>3 AS path FROM json_each(?)) "
+            "SELECT name, base FROM methods m WHERE NOT EXISTS ("
+            "SELECT 1 FROM nodes n WHERE n.name=m.name AND n.codebase=m.base "
+            "AND n.language=m.lang AND n.kind='method' AND n.path < m.path "
+            "LIMIT 1 OFFSET ?)",
+            (dumps(list(methods)), MAX_CANDIDATES - 1),
+        )
+        keys.update(f"name:{base}:{name}" for name, base in rows)
+    return keys
+
+
 def _write_incremental(
     store: Store,
     changed: list[_Parsed],
     touched: list[tuple[int, ScannedFile]],
     old_ids: list[int],
+    moved: list[str],
     progress: Progress,
     resolver_factory: ResolverFactory,
     inputs: ResolutionInputs,
-    inputs_changed: bool,
-) -> int:
+    module_changes: set[str],
+) -> tuple[int, set[str]]:
     """Обычная синхронизация: заменить изменённые файлы и переразрешить затронутые ссылки."""
     progress.start("write", len(changed))
-    old_paths = store.file_paths()
-    changed_keys = {
-        key for node in store.nodes_in_files(old_ids) for key in node_keys(node)
-    }
+
+    changed_keys = _change_keys(store, old_ids)
     store.delete_files(old_ids)
     for file_id, item in touched:
         store.touch_file(file_id, item.size, item.mtime_ns)
+    if not old_ids and not changed and not module_changes:
+        progress.finish()
+        return 0, set()
     new_ids: list[int] = []
     for parsed in changed:
         file_id, _ = _insert(store, parsed, with_refs=True)
         new_ids.append(file_id)
         progress.advance()
-    changed_keys.update(
-        key for node in store.nodes_in_files(new_ids) for key in node_keys(node)
-    )
-    if old_paths != store.file_paths():
-        changed_keys.update({"modules:python", "modules:ecmascript", "modules:go"})
+    changed.clear()
+    changed_keys.update(_change_keys(store, new_ids))
+    changed_keys.update(module_changes)
+    for path in moved:
+        changed_keys.update(module_keys(path))
+        if path.endswith((".py", ".pyi")):
+            changed_keys.add("modules:python")
+        if path.endswith(".go"):
+            changed_keys.add("modules:go")
     progress.finish()
 
-    refs = store.refs_to_resolve(changed_keys, all_refs=inputs_changed)
-    progress.start("resolve", len(refs))
-    if not refs:
+    ref_ids, languages = store.ref_ids_to_resolve(changed_keys)
+    progress.start("resolve", len(ref_ids))
+    if not ref_ids:
         progress.finish()
-        return 0
-    files = store.files()
-    paths = set(files)
-    resolver = resolver_factory(store.all_nodes(), paths, inputs)
-    store.delete_ref_edges(refs)
+        return 0, set()
+    if languages & _JS:
+        languages.update(_JS)
+    # WHY: при смене конфигурации модулей затронуты тысячи файлов. Для них
+    # один проход по языку дешевле повторных выборок по отдельным именам.
     batch = _Batch(store, full=False)
-    for ref in refs:
-        language = files[ref.path].language if ref.path in files else ""
-        batch.add(ref, "", resolver.resolve(ref, language))
-        progress.advance()
-    batch.flush()
+    if len(ref_ids) <= _SELECTIVE_LIMIT:
+        refs = store.refs_by_id(ref_ids)
+        files = _resolution_files(store, languages, refs)
+        resolver = _selective_resolver(
+            store, refs, languages, resolver_factory, inputs, files
+        )
+        _resolve_batch(store, resolver, refs, files, batch)
+        progress.advance(len(refs))
+    else:
+        files = dict(store.execute("SELECT path, language FROM files"))
+        resolver = resolver_factory(
+            store.resolution_nodes(languages), set(files), inputs
+        )
+        for offset in range(0, len(ref_ids), _Batch.SIZE):
+            refs = store.refs_by_id(ref_ids[offset : offset + _Batch.SIZE])
+            _resolve_batch(store, resolver, refs, files, batch)
+            progress.advance(len(refs))
     store.save_dependencies(resolver.index.dependencies)
     progress.finish()
-    return batch.edges
+    return batch.edges, languages
+
+
+def _resolution_files(
+    store: Store, languages: set[str], refs: list[RefRow]
+) -> dict[str, str]:
+    # WHY: только разрешателям модулей нужен список путей. PHP, Ansible и
+    # Markdown читают цели из снимка по имени или точному пути.
+    if len(languages) == 1 and languages <= {"php", "markdown", "ansible"}:
+        return dict.fromkeys((ref.path for ref in refs), next(iter(languages)))
+    return dict(store.execute("SELECT path, language FROM files"))
+
+
+def _selective_resolver(
+    store: Store,
+    refs: list[RefRow],
+    languages: set[str],
+    resolver_factory: ResolverFactory,
+    inputs: ResolutionInputs,
+    files: dict[str, str],
+) -> Resolver:
+    """Уточнять снимок, пока для всех обращений известен полный набор кандидатов.
+
+    Returns:
+        Разрешатель на достаточном снимке или на всём языке для длинных цепочек.
+    """
+    selection = SymbolSelection(store, languages)
+    paths = set(files)
+    for _ in range(_MAX_LOOKUP_ROUNDS):
+        # WHY: первый проход может не знать предка или реэкспорт. После добора
+        # строим чистый разрешатель, чтобы сбросить догадки и кэш промахов.
+        ordered = sorted(
+            selection.nodes.values(), key=lambda n: (n.path, n.start_line, n.id)
+        )
+        resolver = resolver_factory(ordered, paths, inputs)
+        resolver.index.lookups = set()
+        for ref in refs:
+            resolver.resolve(ref, files[ref.path])
+        if not selection.extend(resolver.index.lookups):
+            resolver.index.lookups = None
+            return resolver
+    return resolver_factory(store.resolution_nodes(languages), paths, inputs)
+
+
+def _resolve_batch(
+    store: Store,
+    resolver: Resolver,
+    refs: list[RefRow],
+    files: dict[str, str],
+    batch: _Batch,
+) -> None:
+    store.delete_ref_edges(_previous_edges(refs))
+    for ref in refs:
+        batch.add(ref, "", resolver.resolve(ref, files[ref.path]))
+    batch.flush()
+
+
+def _previous_edges(refs: Iterable[RefRow]) -> Iterator[RefRow]:
+    # WHY: в Go преобразование T(x) хранится как ссылка calls, но разрешатель
+    # мог записать ребро references. После смены цели надо убрать и его.
+    for ref in refs:
+        yield ref
+        if ref.target is not None and ref.kind == "calls" and ref.path.endswith(".go"):
+            yield replace(ref, kind="references")
 
 
 class _Batch:
@@ -688,14 +874,14 @@ def _parse_all(
         return
     workers = max(1, min(os.cpu_count() or 1, 8))
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        yield from pool.map(_parse_job, jobs, chunksize=16)
+        yield from pool.map(_parse_job, jobs, chunksize=16, buffersize=2 * workers)
 
 
 def _parse_job(
     job: tuple[str, str, Language, str | None],
 ) -> tuple[str, FileExtract | None]:
     root, path, language, previous_hash = job
-    source = (Path(root) / path).read_bytes()
+    source = read_source(Path(root), path)
     sha = hashlib.sha256(source).hexdigest()
     return sha, None if sha == previous_hash else parse_source(path, source, language)
 
@@ -719,6 +905,8 @@ def parse_source(path: str, source: bytes, language: Language) -> FileExtract:
                 extract = go.extract(path, source)
             case Language.ANSIBLE:
                 extract = ansible.extract(path, source)
+                if extract.nodes and extract.nodes[0].meta.get("vault"):
+                    return replace(extract, generated=generated)
     except (ValueError, RecursionError, UnicodeError) as error:
         extract = _file_only(path, language, source)
         return replace(extract, errors=(f"parse error: {error}",), generated=generated)
@@ -746,7 +934,12 @@ def _ensure_gitignore(config: Config) -> None:
     """Каталог индекса вне ``var/`` не должен попасть в git."""
     gitignore = config.index_dir / ".gitignore"
     if not gitignore.exists():
-        gitignore.write_text("*\n", encoding="utf-8")
+        try:
+            with gitignore.open("x", encoding="utf-8") as handle:
+                handle.write("*\n")
+        except FileExistsError:
+            if gitignore.is_symlink():
+                raise
 
 
 def _json_list(raw: str | None) -> list[str]:

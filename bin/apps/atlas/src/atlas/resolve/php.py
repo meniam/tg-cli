@@ -15,25 +15,38 @@ from atlas.resolve.common import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from atlas.records import NodeRow, RefRow
+    from atlas.records import RefRow
+    from atlas.resolve.index import NodeIndex
 
 
-# Методы, которые PHP сам добавляет каждому enum; объявить их в enum нельзя, узла у них нет.
+# У встроенных методов enum нет собственного узла.
 _ENUM_BUILTINS = frozenset({"cases", "from", "tryfrom"})
 
 
 class PhpResolver(BaseResolver):
     """Разрешение ссылок языка php."""
 
+    def __init__(self, index: NodeIndex) -> None:
+        super().__init__(index)
+        self._file_id: int | None = None
+        self._types: dict[str, Resolution] = {}
+
     def resolve(self, ref: RefRow) -> Resolution:
         """Разрешить ссылку PHP."""
+        # WHY: разные методы обходят одних и тех же предков. При смене файла
+        # нужно повторить выбор кодовой базы и собрать зависимости заново.
+        if self._file_id != ref.file_id:
+            self._file_id = ref.file_id
+            self._types.clear()
         context = ref.context
         if "fqcn" in context:
             return self._php_type(str(context["fqcn"]), ref)
-        if "functions" in context:
-            for candidate in context["functions"]:
+        if candidates := context.get("functions"):
+            for candidate in candidates:
                 found = [
-                    n for n in self._lower_qn(str(candidate)) if n.kind == "function"
+                    n
+                    for n in self._lower_qn(candidate)
+                    if n.language == Language.PHP and n.kind == "function"
                 ]
                 if len(found) == 1:
                     return Resolution(
@@ -45,7 +58,6 @@ class PhpResolver(BaseResolver):
                     )
                 if found:
                     return self._ambiguous(found)
-            candidates = [str(candidate) for candidate in context["functions"]]
             # WHY: неполное имя функции PHP ищет сначала в namespace, потом глобально;
             # не найдена ни там, ни там — это встроенная функция или функция пакета.
             if any("\\" not in candidate for candidate in candidates):
@@ -53,19 +65,26 @@ class PhpResolver(BaseResolver):
             return self._php_missing(candidates[0])
         receiver = context.get("recv")
         if receiver == "type":
-            return self._php_method_on(
-                str(context["type"]), ref.name, "php.receiver.type"
-            )
+            return self._php_method_on(str(context["type"]), ref, "php.receiver.type")
         if receiver == "prop":
             prop_type = self._php_property_type(
-                str(context["type"]), str(context["prop"])
+                str(context["type"]), str(context["prop"]), ref
             )
             if prop_type is not None:
-                return self._php_method_on(prop_type, ref.name, "php.receiver.property")
+                return self._php_method_on(prop_type, ref, "php.receiver.property")
         return self._by_unique_name(ref, NodeKind.METHOD, Language.PHP)
 
     def _php_type(self, fqcn: str, ref: RefRow) -> Resolution:
-        found = [n for n in self._lower_qn(fqcn) if n.kind in _TYPE_KINDS]
+        if fqcn not in self._types:
+            self._types[fqcn] = self._find_type(fqcn, ref)
+        return self._types[fqcn]
+
+    def _find_type(self, fqcn: str, ref: RefRow) -> Resolution:
+        found = [
+            n
+            for n in self._lower_qn(fqcn)
+            if n.language == Language.PHP and n.kind in _TYPE_KINDS
+        ]
         if len(found) == 1:
             return Resolution(
                 RefStatus.RESOLVED, found[0], Provenance.RESOLVED, 0.95, "php.fqcn"
@@ -97,58 +116,64 @@ class PhpResolver(BaseResolver):
             else _EXTERNAL
         )
 
-    def _php_class(self, fqcn: str) -> NodeRow | None:
-        found = [n for n in self._lower_qn(fqcn) if n.kind in _TYPE_KINDS]
-        return found[0] if len(found) == 1 else None
-
-    def _php_hierarchy(self, fqcn: str) -> Iterable[tuple[str, NodeRow | None]]:
-        """Тип и его предки: родители, трейты, интерфейсы; без повторов."""
-        queue = [fqcn]
+    def _php_hierarchy(
+        self, fqcn: str, ref: RefRow
+    ) -> Iterable[tuple[str, Resolution]]:
+        """Тип и его предки с тем же выбором кодовой базы, что и у ссылки на тип."""
+        stack = [fqcn]
         seen: set[str] = set()
-        while queue and len(seen) < _MAX_HIERARCHY:
-            current = queue.pop(0)
-            if current.lower() in seen:
+        while stack and len(seen) < _MAX_HIERARCHY:
+            current = stack.pop()
+            key = current.lower()
+            if key in seen:
                 continue
-            seen.add(current.lower())
-            node = self._php_class(current)
-            yield current, node
+            seen.add(key)
+            resolved = self._php_type(current, ref)
+            yield current, resolved
+            node = resolved.target
             if node is None:
                 continue
-            for key in ("traits", "extends", "implements"):
-                queue.extend(str(item) for item in node.meta.get(key, []))
+            # WHY: метод из вложенного трейта перекрывает метод родителя, а метод
+            # предка важнее объявления в интерфейсе самого класса.
+            for relation in ("implements", "extends", "traits"):
+                stack.extend(reversed(node.meta.get(relation, ())))
 
-    def _php_method_on(self, fqcn: str, method: str, via: str) -> Resolution:
-        enum = self._php_class(fqcn)
-        if (
-            enum is not None
-            and enum.kind == "enum"
-            and method.lower() in _ENUM_BUILTINS
-        ):
-            # WHY: cases(), from() и tryFrom() вшиты в язык, метода в проекте нет; вызов
-            # ведёт в узел enum, чтобы incoming/affected видели, кто его использует.
-            return Resolution(
-                RefStatus.RESOLVED, enum, Provenance.RESOLVED, 0.95, "php.enum-builtin"
-            )
+    def _php_method_on(self, fqcn: str, ref: RefRow, via: str) -> Resolution:
         external_ancestor = False
-        for current, node in self._php_hierarchy(fqcn):
+        for current, resolved in self._php_hierarchy(fqcn, ref):
+            node = resolved.target
             if node is None:
-                external_ancestor = True
+                if resolved.status == RefStatus.AMBIGUOUS:
+                    return resolved
+                external_ancestor |= resolved.status == RefStatus.EXTERNAL
                 continue
             members = [
                 n
-                for n in self._file_nodes(node.path)
-                if n.kind == "method"
-                and n.qualified_name.lower() == f"{current}::{method}".lower()
+                for n in self._lower_qn(f"{current}::{ref.name}")
+                if n.kind == "method" and n.path == node.path
             ]
+            if len(members) > 1:
+                return self._ambiguous(members)
             if members:
-                confidence = 0.95 if current.lower() == fqcn.lower() else 0.9
+                confidence = 0.95 if current == fqcn else 0.9
                 return Resolution(
                     RefStatus.RESOLVED, members[0], Provenance.RESOLVED, confidence, via
                 )
+            if node.kind == "enum" and ref.name.lower() in _ENUM_BUILTINS:
+                # WHY: у обычного enum from() может быть объявлен явно. Только
+                # при отсутствии метода ведём вызов в сам enum для incoming/affected.
+                return Resolution(
+                    RefStatus.RESOLVED,
+                    node,
+                    Provenance.RESOLVED,
+                    0.95,
+                    "php.enum-builtin",
+                )
         return _EXTERNAL if external_ancestor else _UNRESOLVED
 
-    def _php_property_type(self, fqcn: str, prop: str) -> str | None:
-        for _, node in self._php_hierarchy(fqcn):
+    def _php_property_type(self, fqcn: str, prop: str, ref: RefRow) -> str | None:
+        for _, resolved in self._php_hierarchy(fqcn, ref):
+            node = resolved.target
             if node is None:
                 continue
             props = node.meta.get("props", {})

@@ -1,10 +1,27 @@
 """Типизированные записи сохранённого графа, независимые от хранилища."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from atlas.bindings import Binding
+
+
+# Вид поиска, значение и уточнение (кодовая база или имя члена файла).
+type SymbolLookup = tuple[
+    Literal[
+        "qualified",
+        "name",
+        "file",
+        "member",
+        "namespace",
+        "note",
+        "directory",
+        "folder",
+    ],
+    str,
+    str,
+]
 
 
 @dataclass(frozen=True, slots=True)

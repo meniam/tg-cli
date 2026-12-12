@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 from atlas import lang
 from atlas.errors import AtlasError
 from atlas.query import location
-from atlas.text import frontmatter, normalize
+from atlas.text import normalize
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -281,6 +281,7 @@ class Score(TypedDict):
     coverage: float
     matched_in: list[str]
     exact: NotRequired[bool]
+    exact_phrase: NotRequired[bool]
     explain: NotRequired[dict[str, Any]]
     checked: NotRequired[str]
 
@@ -295,7 +296,7 @@ class SearchHit(Score):
     end_line: int
     title: str
     symbols: list[str]
-    snippet: str
+    content: str
     generated: bool
 
 
@@ -355,7 +356,8 @@ def search(
         for group, count in zip(groups, frequencies, strict=True)
         if count == 0
     ]
-    weights = _weights(store, frequencies)
+    record_count = int(store.execute("SELECT count(*) FROM chunks").fetchone()[0])
+    weights = _weights(record_count, frequencies)
     candidates, total = _candidates(
         store,
         expressions,
@@ -364,6 +366,8 @@ def search(
         scopes or (*BUILTIN_SCOPES, *default_scopes),
         groups,
         conditions,
+        broad=not scopes and sum(frequencies) > max(RESCUE_SCAN, record_count // 6),
+        file_limit=limit if files_only else 0,
     )
 
     identifiers = [
@@ -376,6 +380,26 @@ def search(
     spoken = _spoken(text)
     bonuses = {**_SCOPE_BONUS, **(scope_bonus or {})}
     results: list[SearchHit] = []
+    # WHY: в вопросе между именами кода могут быть предлоги. Соседство
+    # нескольких имён в исходнике сильнее отдельного упоминания каждого.
+    phrase = None
+    if len(identifiers) > 1:
+        phrase = re.compile(
+            r"(?<![\w$])" + r"\s+".join(map(re.escape, identifiers)) + r"(?![\w$])"
+        )
+    lone = None
+    if missing and len(missing) == len(groups) - 1:
+        lone = next(g for g, w in zip(groups, weights, strict=True) if w)
+    name_terms: frozenset[str] = frozenset()
+    if len(groups) > 1 and lang.is_cyrillic(normalized):
+        name_terms = frozenset(
+            v
+            for g in groups
+            if not g.exact
+            for v in g.variants
+            if v not in g.synonyms or synonym_weight == 1
+        )
+    prefixes = tuple(v for v in name_terms if len(v) >= PREFIX_MIN_LENGTH)
     for row in candidates:
         fields = _fields(row)
         match = _score(
@@ -384,11 +408,15 @@ def search(
             groups,
             weights,
             row,
+            name_terms=name_terms,
+            prefixes=prefixes,
             scope_bonus=bonuses,
             synonym_weight=synonym_weight,
             explain=explain,
         )
         bonus, exact = _identifier_bonus(row, identifiers)
+        if exact and phrase and phrase.search(row["content"]):
+            match["exact_phrase"] = True
         name_points, name_exact = _name_bonus(row, names)
         bonus += name_points
         exact = exact or name_exact
@@ -403,6 +431,8 @@ def search(
             match["exact"] = exact or bool(who)
         if len(match["missed"]) == len(groups):
             continue
+        if lone and _weak_prefix(lone, match, fields["content"]):
+            continue
         hit: SearchHit = {
             **match,
             "kind": row["kind"],
@@ -413,9 +443,7 @@ def search(
             "title": row["title"],
             "symbols": row["symbols"],
             "generated": row["generated"],
-            "snippet": _snippet(
-                row["content"], [v for g in groups for v in g.variants]
-            ),
+            "content": row["content"],
         }
         if checked := _checked(row):
             hit["checked"] = checked
@@ -431,6 +459,7 @@ def search(
     results.sort(
         key=lambda r: (
             -int(r.get("exact", False)),
+            -int(r.get("exact_phrase", False)),
             -r["coverage"],
             r["generated"],
             -r["score"],
@@ -452,7 +481,23 @@ def search(
     meta = _meta(groups, missing, total)
     if explain and (stopped := _stopped(normalized, stop_words)):
         meta["stop_words"] = stopped
-    return {"meta": meta, "results": [_public(result) for result in limited]}
+    # WHY: для формирования отрывка надо нормализовать строки исходника. Это нужно
+    # только для записей, которые вошли в ответ, и никогда при выдаче путей.
+    variants = [v for g in groups for v in g.variants]
+    return {"meta": meta, "results": [_public(result, variants) for result in limited]}
+
+
+def _weak_prefix(group: _Group, match: Score, content: str) -> bool:
+    # WHY: если весь остальной запрос неизвестен, одного совпадения
+    # по началу русского слова в тексте мало. «Квантовый» даёт «квантование».
+    return (
+        not match.get("exact")
+        and match["matched_in"] == ["content"]
+        and lang.is_cyrillic(group.word)
+        and len(group.variants) == 1
+        and group.word != group.variants[0]
+        and not _term_pattern((group.word, *group.variants), exact=True).search(content)
+    )
 
 
 def _meta(groups: Sequence[_Group], missing: list[str], total: int) -> dict[str, Any]:
@@ -605,6 +650,10 @@ def _groups(
         if lang.is_cyrillic(term):
             base = lang.stem(term)
             literal = [base, *lang.english(term, base)]
+            for spelling in lang.spellings(base):
+                literal.append(spelling)
+                literal.extend(lang.english(spelling, spelling))
+                extra += index.get(spelling, ())
             if term in proper:
                 literal.append(lang.translit(base))
             extra += index.get(base, ())
@@ -642,7 +691,7 @@ def _synonym_index(synonyms: Mapping[str, Sequence[str]]) -> dict[str, list[str]
     return index
 
 
-def _weights(store: Store, frequencies: Sequence[int]) -> list[float]:
+def _weights(total: int, frequencies: Sequence[int]) -> list[float]:
     """Вес слова запроса по редкости, от 0 до 1: частое «api» весит меньше редкого «прокс».
 
     Без весов запись, где совпали три общих слова, обгоняет запись с двумя редкими, и
@@ -652,7 +701,6 @@ def _weights(store: Store, frequencies: Sequence[int]) -> list[float]:
         Нормализованные веса редкости в порядке терминов.
 
     """
-    total = int(store.execute("SELECT count(*) FROM chunks").fetchone()[0]) or 1
     idf = [
         math.log((total + 1) / (count + 1)) + 0.1 if count else 0.0
         for count in frequencies
@@ -679,6 +727,9 @@ def _candidates(
     scopes: Sequence[str],
     groups: Sequence[_Group],
     conditions: Sequence[tuple[str, Any]] = (),
+    *,
+    file_limit: int = 0,
+    broad: bool = False,
 ) -> tuple[list[Candidate], int]:
     """Кандидаты: лучшие по весу совпавших слов и bm25, плюс совпавшие по имени.
 
@@ -690,31 +741,43 @@ def _candidates(
     Returns:
         Кандидаты с текстами и общее число совпавших записей.
     """
-    union = " UNION ALL ".join(
-        "SELECT rowid AS id, rank, ? AS weight FROM chunks_fts WHERE chunks_fts MATCH ?"
-        for _ in expressions
+    active = [(w, e) for w, e in zip(weights, expressions, strict=True) if w]
+    if not active:
+        return [], 0
+    match = (
+        "SELECT rowid AS id, rank, ? AS hits FROM chunks_fts WHERE chunks_fts MATCH ?"
     )
-    union_params: list[Any] = [
-        value for pair in zip(weights, expressions, strict=True) for value in pair
-    ]
-    filters = [f"f.scope IN ({', '.join('?' for _ in scopes)})"]
-    params: list[Any] = [*union_params, *scopes]
-    if kinds:
-        filters.append(f"c.kind IN ({', '.join('?' for _ in kinds)})")
-        params.extend(kinds)
-    for fragment, value in conditions:
-        filters.append(fragment)
-        params.append(value)
-    where = " AND ".join(filters)
-    hits = (
-        f"SELECT id, sum(weight) AS hits, sum(rank) AS rank FROM ({union}) GROUP BY id"  # noqa: S608  # фрагменты из литералов
-    )
-    # WHY: материализуем только id и веса. COUNT и выдача используют один набор,
-    # а тексты и JSON читаются лишь для отобранных фрагментов.
+    hits = match
+    if len(active) > 1:
+        union = " UNION ALL ".join([match] * len(active))
+        hits = f"SELECT id, sum(hits) AS hits, sum(rank) AS rank FROM ({union}) GROUP BY id"  # noqa: S608  # одинаковые SELECT с параметрами
+    params: list[Any] = [value for pair in active for value in pair]
+    if broad and not kinds and not conditions:
+        # WHY: при десятках тысяч совпадений дешевле один раз взять исключённые
+        # id из chunks_file, чем читать страницы chunks с текстами для каждого id.
+        selection = (
+            "WHERE h.id NOT IN (SELECT c.id FROM files f CROSS JOIN chunks c "
+            "ON c.file_id=f.id WHERE f.scope NOT IN (SELECT value FROM json_each(?)))"
+        )
+        params.append(json.dumps(scopes))
+    else:
+        params.extend(scopes)
+        scope_marks = ", ".join("?" for _ in scopes)
+        filters = [f"f.scope IN ({scope_marks})"]
+        if kinds:
+            filters.append(f"c.kind IN ({', '.join('?' for _ in kinds)})")
+            params.extend(kinds)
+        for fragment, value in conditions:
+            filters.append(fragment)
+            params.append(value)
+        selection = (
+            "JOIN chunks c ON c.id=h.id JOIN files f ON f.id=c.file_id WHERE "
+            + " AND ".join(filters)
+        )
+    # COUNT и выдача используют один отфильтрованный набор id и весов.
     ranked = store.execute(
-        f"WITH hits AS MATERIALIZED ({hits}), filtered AS MATERIALIZED ("  # noqa: S608  # SQL-фрагменты — литералы, значения переданы параметрами
-        f"SELECT h.id, h.hits, h.rank FROM hits h JOIN chunks c ON c.id=h.id "
-        f"JOIN files f ON f.id=c.file_id WHERE {where}) "
+        f"WITH hits AS ({hits}), filtered AS MATERIALIZED ("  # noqa: S608  # SQL-фрагменты — литералы, значения переданы параметрами
+        f"SELECT h.id, h.hits, h.rank FROM hits h {selection}) "
         "SELECT h.id, c.title, f.path, c.symbols, (SELECT count(*) FROM filtered) "
         "FROM (SELECT * FROM filtered ORDER BY hits DESC, rank ASC, id LIMIT ?) h "
         "JOIN chunks c ON c.id=h.id JOIN files f ON f.id=c.file_id "
@@ -725,7 +788,18 @@ def _candidates(
         return [], 0
     total = int(ranked[0][-1])
     chosen = [int(row[0]) for row in ranked[:CANDIDATE_LIMIT]]
-    chosen += _rescued(ranked[CANDIDATE_LIMIT:], groups, weights)
+    tail = ranked[CANDIDATE_LIMIT:]
+    chosen += _rescued(tail, groups, weights)
+    if file_limit and tail:
+        # WHY: ограничение пула действует на записи, а -o path считает разные файлы.
+        selected = set(chosen)
+        paths = {row[2] for row in ranked if row[0] in selected}
+        for chunk_id, _, path, *_ in tail:
+            if len(paths) >= file_limit:
+                break
+            if path not in paths:
+                chosen.append(int(chunk_id))
+                paths.add(path)
     marks = ", ".join("?" for _ in chosen)
     rows = {
         int(row[0]): row[1:]
@@ -771,6 +845,20 @@ def _candidates(
     return candidates, total
 
 
+_normalize_short = lru_cache(maxsize=8192)(normalize)
+
+
+def _label(value: str) -> str:
+    # WHY: отбор и ранжирование повторно нормализуют одни и те же имена.
+    # Тела файлов и длинные заголовки не должны оставаться в кэше между запросами.
+    return _normalize_short(value) if len(value) <= 512 else normalize(value)
+
+
+@lru_cache(maxsize=1024)
+def _file_stem(path: str) -> str:
+    return normalize(PurePosixPath(path).stem)
+
+
 def _rescued(
     tail: Sequence[Sequence[Any]], groups: Sequence[_Group], weights: Sequence[float]
 ) -> list[int]:
@@ -788,7 +876,6 @@ def _rescued(
     # WHY: normalize стоит дороже всего остального в этой функции, а пути и заголовки
     # соседних записей одного файла повторяются. Строка без единого варианта запроса
     # совпасть не может: её отбрасывает дешёвая проверка подстрокой до normalize.
-    normalized = lru_cache(maxsize=4096)(normalize)
     variants = tuple({v for group in groups for v in group.variants})
     needed = RESCUE_SHARE * (sum(weights) or 1.0)
     scored: list[tuple[float, int, int]] = []
@@ -796,15 +883,14 @@ def _rescued(
         raw = f"{title} {path} {symbols}".lower()
         if not any(variant in raw for variant in variants):
             continue
-        name = " ".join(
-            (normalized(str(title)), normalized(str(path)), normalized(str(symbols)))
-        )
+        name = " ".join((_label(title), _label(path), _label(symbols)))
         covered = sum(
             weight
             for pattern, weight in zip(patterns, weights, strict=True)
             if pattern.search(name)
         )
-        if covered >= needed:
+        # Заголовок из одного термина важен даже при малом весе этого слова.
+        if covered >= needed or _label(title) in variants:
             scored.append((-covered, position, int(chunk_id)))
     scored.sort()
     return [chunk_id for _, _, chunk_id in scored[:RESCUE_LIMIT]]
@@ -812,9 +898,9 @@ def _rescued(
 
 def _fields(row: Candidate) -> dict[str, str]:
     return {
-        "title": normalize(str(row["title"])),
-        "path": normalize(str(row["path"])),
-        "symbols": normalize(" ".join(row["symbols"])),
+        "title": _label(row["title"]),
+        "path": _label(row["path"]),
+        "symbols": _label(" ".join(row["symbols"])),
         "relations": row["search_relations"],
         "content": row["search_content"],
     }
@@ -827,6 +913,8 @@ def _score(
     weights: Sequence[float],
     row: Candidate,
     *,
+    name_terms: frozenset[str],
+    prefixes: tuple[str, ...],
     scope_bonus: Mapping[str, int],
     synonym_weight: float = 1.0,
     explain: bool = False,
@@ -859,7 +947,7 @@ def _score(
     matched_weight = 0.0
     words: dict[str, Any] = {}
     for group, weight in zip(groups, weights, strict=True):
-        literal = [v for v in group.variants if v not in group.synonyms]
+        literal = tuple(v for v in group.variants if v not in group.synonyms)
         word_pattern = _term_pattern(literal, exact=group.exact) if literal else None
         synonym_pattern = _term_pattern(group.synonyms) if group.synonyms else None
         found: dict[str, float] = {}
@@ -886,7 +974,24 @@ def _score(
         else:
             missed.append(group.word)
     bonus: dict[str, int] = {}
-    if normalize(PurePosixPath(str(row["path"])).stem) == query:
+    stem = _file_stem(row["path"])
+    if name_terms and row["scope"] == "source":
+        # WHY: в вопросе по-русски порядок слов часто обратен имени в коде.
+        # Учитываем и составное имя файла, и пару «владелец + метод».
+        terms = set(stem.split())
+        named = {
+            word for word in terms if word in name_terms or word.startswith(prefixes)
+        }
+        if len(named) >= 2 and named == terms:
+            bonus["file_name_terms"] = 120
+        if row["kind"] == "method" and named:
+            method = _label(row["title"].rsplit("::", 1)[-1].rsplit(".", 1)[-1])
+            if named - {method} and any(
+                method in group.variants and method not in group.synonyms
+                for group in groups
+            ):
+                bonus["method_is_term"] = 40
+    if stem == query:
         bonus["file_name_is_query"] = 300
     if fields["title"].endswith(query):
         bonus["title_ends_with_query"] = 160
@@ -895,7 +1000,9 @@ def _score(
     if scope_points := scope_bonus.get(str(row["scope"]), 0):
         bonus["scope"] = scope_points
     score += sum(bonus.values())
-    total_weight = sum(weights) or 1.0
+    # Отсутствующие во всём индексе слова не участвуют в отборе FTS,
+    # но при их пропуске покрытие не должно равняться единице.
+    total_weight = sum(weights) + weights.count(0.0)
     result: Score = {
         "score": int(score),
         "missed": missed,
@@ -1087,7 +1194,8 @@ def ip_addresses(text: str) -> list[str]:
     return found
 
 
-def _term_pattern(variants: Sequence[str], *, exact: bool = False) -> re.Pattern[str]:
+@lru_cache(maxsize=256)
+def _term_pattern(variants: tuple[str, ...], *, exact: bool = False) -> re.Pattern[str]:
     alternatives = [
         re.escape(v) + ("" if len(v) >= PREFIX_MIN_LENGTH and not exact else r"(?= |$)")
         for v in variants
@@ -1112,10 +1220,10 @@ def _checked(row: Candidate) -> str:
     """
     if row["kind"] != "section" or row["start_line"] != 1:
         return ""
-    return frontmatter(str(row["content"])).get("checked", "")
+    return row["fields"].get("checked", "")
 
 
-def _public(result: SearchHit) -> dict[str, Any]:
+def _public(result: SearchHit, variants: Sequence[str]) -> dict[str, Any]:
     """Запись ответа: что открыть, что это, затем оценки; пустое и подразумеваемое опущено."""
     path = str(result["path"])
     public: dict[str, Any] = {
@@ -1125,7 +1233,7 @@ def _public(result: SearchHit) -> dict[str, Any]:
     title = _short_title(str(result["title"]), path)
     if title:
         public["title" if result["kind"] == "section" else "name"] = title
-    public["snippet"] = result["snippet"]
+    public["snippet"] = _snippet(result["content"], variants)
     public["score"] = result["score"]
     public["match"] = _strongest(result)
     if result["missed"]:

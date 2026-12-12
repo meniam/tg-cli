@@ -8,7 +8,8 @@
 
 import inspect
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +51,6 @@ _COMPOUND = frozenset(
         "match_statement",
     }
 )
-_IMPORTS = frozenset({"import_statement", "import_from_statement"})
 _EXCEPT = frozenset({"except_clause", "except_group_clause"})
 _ENUM_BASES = frozenset({"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"})
 _SKIPPED_BASES = frozenset({"object", "Generic", "Protocol", "ABC"})
@@ -96,7 +96,7 @@ def extract(path: str, source: bytes) -> FileExtract:
     tree = parser_for(Language.PYTHON).parse(source)
     extractor = _PythonExtractor(path)
     extractor.run(tree.root_node)
-    errors = ("syntax errors in file",) if tree.root_node.has_error else ()
+    errors = ("syntax errors in file",) if _has_errors(tree.root_node) else ()
     return FileExtract(
         path=path,
         language=Language.PYTHON,
@@ -107,12 +107,33 @@ def extract(path: str, source: bytes) -> FileExtract:
     )
 
 
+def _has_errors(root: TsNode) -> bool:
+    if not root.has_error:
+        return False
+    # WHY: грамматика 0.25 разбирает импорт Python 3.15 правильно, но выделяет
+    # префикс lazy в отдельный ERROR. Другие ошибки файла должны остаться видны.
+    for node in root.children:
+        if not node.has_error:
+            continue
+        following = node.next_sibling
+        if not (
+            node.is_error
+            and node.text == b"lazy"
+            and following is not None
+            and following.type in {"import_statement", "import_from_statement"}
+            and line(node) == line(following)
+        ):
+            return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class _ClassContext:
-    """Класс, чьи методы разбираются: его полное имя в файле и первый предок."""
+    """Класс, первый предок и типы полей, собранные при разборе тела класса."""
 
     qualified: str
     parent: Binding | None
+    props: dict[str, Binding] = field(default_factory=dict)
 
 
 class _Scope:
@@ -126,12 +147,13 @@ class _Scope:
         prefix: str,
         outer: _Scope | None = None,
         owner: _ClassContext | None = None,
-        receiver: str | None = None,
     ) -> None:
         self.prefix = prefix
         self.outer = outer
         self.owner = owner
-        self.receiver = receiver
+        self.receiver: str | None = None
+        self.class_receiver = False
+        self.imports: dict[str, dict[str, str]] = {}
         self.variables: dict[str, Binding | None] = {}
         # Тип элемента контейнера: ``items: list[Foo]`` даёт ``items`` -> привязка ``Foo``.
         self.elements: dict[str, Binding] = {}
@@ -164,6 +186,8 @@ class _Scope:
         for scope in self.chain():
             if name in scope.variables:
                 return True, scope.variables[name]
+            if name in scope.imports:
+                break
         return False, None
 
     def function(self, name: str) -> str | None:
@@ -171,15 +195,25 @@ class _Scope:
         for scope in self.chain():
             if name in scope.functions:
                 return scope.functions[name]
+            if name in scope.variables or name in scope.imports:
+                break
         return None
 
-    def receiver_owner(self, name: str) -> _ClassContext | None:
+    def receiver_owner(
+        self, name: str, *, class_only: bool = False
+    ) -> _ClassContext | None:
         """Класс, если ``name`` — первый параметр метода (``self``, ``cls``)."""
         for scope in self.chain():
-            if scope.receiver is not None and scope.receiver == name:
-                return scope.owner
-            if name in scope.variables:
+            if (
+                name in scope.variables
+                or name in scope.imports
+                or name in scope.functions
+            ):
                 return None
+            if scope.receiver == name:
+                if class_only and not scope.class_receiver:
+                    return None
+                return scope.owner
         return None
 
     def parent(self) -> Binding | None:
@@ -197,8 +231,6 @@ class _PythonExtractor:
         self.nodes: list[Node] = []
         self.refs: list[Ref] = []
         self.edges: list[Edge] = []
-        self.imports: dict[str, dict[str, str]] = {}
-        self.module_imports: dict[str, dict[str, str]] = {}
         self.star_imports: list[str] = []
         self.top_level: set[str] = set()
         self.public: set[str] | None = None
@@ -210,12 +242,9 @@ class _PythonExtractor:
     def run(self, root: TsNode) -> None:
         statements = list(root.named_children)
         self._collect(statements)
-        for node in walk(root):
-            if node.type in _IMPORTS:
-                self._register_import(node, self.imports)
         meta: dict[str, Any] = {}
-        if self.module_imports:
-            meta["imports"] = self.module_imports
+        if self.file_scope.imports:
+            meta["imports"] = self.file_scope.imports
         if self.star_imports:
             meta["star_imports"] = self.star_imports
         self._add(
@@ -239,7 +268,7 @@ class _PythonExtractor:
         for statement in statements:
             match statement.type:
                 case "import_statement" | "import_from_statement":
-                    self._register_import(statement, self.imports, self.module_imports)
+                    self._register_import(statement, self.file_scope)
                 case kind if kind in _DEFINITIONS:
                     name = text(_definition(statement).child_by_field_name("name"))
                     if name:
@@ -275,9 +304,7 @@ class _PythonExtractor:
             return
         self.top_level.add(name)
 
-    def _register_import(
-        self, statement: TsNode, *targets: dict[str, dict[str, str]]
-    ) -> None:
+    def _register_import(self, statement: TsNode, scope: _Scope) -> None:
         """Записать привязки импорта; первая привязка имени побеждает."""
         bindings: dict[str, dict[str, str]] = {}
         if statement.type == "import_statement":
@@ -299,7 +326,7 @@ class _PythonExtractor:
             if any(
                 child.type == "wildcard_import" for child in statement.named_children
             ):
-                if module not in self.star_imports:
+                if scope is self.file_scope and module not in self.star_imports:
                     self.star_imports.append(module)
                 return
             for name_node in statement.children_by_field_name("name"):
@@ -310,9 +337,8 @@ class _PythonExtractor:
                     imported = local = text(name_node)
                 if imported and local:
                     bindings[local] = {"from": module, "imported": imported}
-        for target in targets:
-            for local, binding in bindings.items():
-                target.setdefault(local, binding)
+        for local, binding in bindings.items():
+            scope.imports.setdefault(local, binding)
 
     def _module_block(self, statements: Iterable[TsNode]) -> None:
         for statement in statements:
@@ -339,7 +365,7 @@ class _PythonExtractor:
                 self._module_block(child.named_children)
             elif child.type.endswith("_clause"):
                 if child.type in _EXCEPT:
-                    self._except_refs(child, self.file_id)
+                    self._except_refs(child, self.file_id, self.file_scope)
                 self._compound(child)
             else:
                 self._scan(child, self.file_id, self.file_scope)
@@ -446,11 +472,15 @@ class _PythonExtractor:
         )
         parameters = definition.child_by_field_name("parameters")
         for parameter in parameters.named_children if parameters is not None else []:
-            self._type_refs(parameter.child_by_field_name("type"), function_id)
+            self._type_refs(
+                parameter.child_by_field_name("type"), function_id, enclosing
+            )
             default = parameter.child_by_field_name("value")
             if default is not None:
                 self._scan(default, function_id, enclosing)
-        self._type_refs(definition.child_by_field_name("return_type"), function_id)
+        self._type_refs(
+            definition.child_by_field_name("return_type"), function_id, enclosing
+        )
         if body is not None:
             self._scan(body, function_id, scope)
 
@@ -462,7 +492,8 @@ class _PythonExtractor:
         owner: _ClassContext | None,
         decorator_names: set[str],
     ) -> _Scope:
-        scope = _Scope(qualified, enclosing, owner)
+        # WHY: аннотации метода видят имена класса, но тело метода их не наследует.
+        scope = _Scope(qualified, enclosing.outer if owner else enclosing, owner)
         parameters = definition.child_by_field_name("parameters")
         expects_receiver = owner is not None and "staticmethod" not in decorator_names
         for parameter in parameters.named_children if parameters is not None else []:
@@ -471,9 +502,10 @@ class _PythonExtractor:
                 continue
             if expects_receiver:
                 scope.receiver = name
+                scope.class_receiver = "classmethod" in decorator_names
                 expects_receiver = False
                 continue
-            scope.assign(name, self._annotation_binding(type_node))
+            scope.assign(name, self._annotation_binding(type_node, enclosing))
             self._remember_element(scope, name, type_node)
         body = definition.child_by_field_name("body")
         if body is not None:
@@ -519,7 +551,7 @@ class _PythonExtractor:
             elif last == "ABC":
                 flags |= FLAG_ABSTRACT
             if last not in _SKIPPED_BASES:
-                bases.append(self.binding(dotted))
+                bases.append(self.binding(dotted, enclosing))
         class_id = self._unique_id(node_id(kind, self.path, qualified), outer)
         context = _ClassContext(qualified, bases[0] if bases else None)
         body = definition.child_by_field_name("body")
@@ -527,9 +559,6 @@ class _PythonExtractor:
         meta: dict[str, Any] = {}
         if bases:
             meta["extends"] = bases
-        props = self._class_props(members, context, enclosing)
-        if props:
-            meta["props"] = props
         self._add(
             Node(
                 id=class_id,
@@ -560,79 +589,40 @@ class _PythonExtractor:
                 self._definition(
                     member,
                     class_id,
-                    class_scope if method_owner is None else enclosing,
+                    class_scope,
                     method_owner,
                 )
             elif member.type == "expression_statement":
                 self._class_attribute(member, context, class_id, kind, class_scope)
+            elif member.type in {"import_statement", "import_from_statement"}:
+                self._register_import(member, class_scope)
+                self._import_refs(member, class_id)
             elif member.type != "comment":
                 self._scan(member, class_id, class_scope)
+        if context.props:
+            meta["props"] = context.props
 
-    def _class_props(
-        self, members: list[TsNode], context: _ClassContext, enclosing: _Scope
-    ) -> dict[str, Binding]:
-        """Типы атрибутов: аннотации в теле класса и присваивания ``self.x`` в методах."""
-        props: dict[str, Binding] = {}
-        for member in members:
-            if member.type == "expression_statement":
-                assignment = _assignment(member)
-                left = (
-                    assignment.child_by_field_name("left")
-                    if assignment is not None
-                    else None
-                )
-                if (
-                    assignment is not None
-                    and left is not None
-                    and left.type == "identifier"
-                ):
-                    binding = self._annotation_binding(
-                        assignment.child_by_field_name("type")
-                    )
-                    if binding is not None:
-                        props[text(left)] = binding
-                continue
-            if member.type not in _DEFINITIONS:
-                continue
-            definition = _definition(member)
-            name = text(definition.child_by_field_name("name"))
-            body = definition.child_by_field_name("body")
-            if definition.type != "function_definition" or body is None:
-                continue
-            decorator_names = {
-                _dotted_name(d).rsplit(".", 1)[-1]
-                for d in member.named_children
-                if d.type == "decorator"
-            }
-            scope = self._function_scope(
-                definition,
-                f"{context.qualified}.{name}",
-                enclosing,
-                context,
-                decorator_names,
-            )
-            if scope.receiver is None:
-                continue
-            for node in walk(body, _DEFINITIONS):
-                if node.type != "assignment":
-                    continue
-                left = node.child_by_field_name("left")
-                if left is None or left.type != "attribute":
-                    continue
-                target = left.child_by_field_name("object")
-                attribute = left.child_by_field_name("attribute")
-                if (
-                    target is None
-                    or attribute is None
-                    or text(target) != scope.receiver
-                ):
-                    continue
-                binding = self._annotation_binding(
-                    node.child_by_field_name("type")
-                ) or self._value_binding(node.child_by_field_name("right"), scope)
-                if binding is not None:
-                    props.setdefault(text(attribute), binding)
-        return props
+    def _method_property(self, node: TsNode, scope: _Scope) -> None:
+        """Запомнить тип поля при присваивании в методе, например ``self.repo = repo``."""
+        if scope.owner is None or scope.receiver is None:
+            return
+        left = node.child_by_field_name("left")
+        if left is None or left.type != "attribute":
+            return
+        target = left.child_by_field_name("object")
+        attribute = left.child_by_field_name("attribute")
+        if (
+            target is None
+            or target.type != "identifier"
+            or attribute is None
+            or text(target) != scope.receiver
+        ):
+            return
+        binding = self._annotation_binding(
+            node.child_by_field_name("type"), scope
+        ) or self._value_binding(node.child_by_field_name("right"), scope)
+        if binding is not None:
+            scope.owner.props.setdefault(text(attribute), binding)
 
     def _class_attribute(
         self,
@@ -672,7 +662,10 @@ class _PythonExtractor:
             )
         )
         self._contains(class_id, attribute_id, statement)
-        self._type_refs(assignment.child_by_field_name("type"), attribute_id)
+        annotation = assignment.child_by_field_name("type")
+        if (binding := self._annotation_binding(annotation, scope)) is not None:
+            context.props[name] = binding
+        self._type_refs(annotation, attribute_id, scope)
         right = assignment.child_by_field_name("right")
         if right is not None:
             self._scan(right, attribute_id, scope)
@@ -694,7 +687,7 @@ class _PythonExtractor:
         right = assignment.child_by_field_name("right")
         self.file_scope.assign(
             name,
-            self._annotation_binding(type_node)
+            self._annotation_binding(type_node, self.file_scope)
             or self._value_binding(right, self.file_scope),
         )
         if name == "__all__":
@@ -717,10 +710,10 @@ class _PythonExtractor:
             )
         )
         self._contains(self.file_id, value_id, statement)
-        self._type_refs(type_node, value_id)
+        self._type_refs(type_node, value_id, self.file_scope)
         if right is not None:
             if is_alias:
-                self._type_refs(right, value_id)
+                self._type_refs(right, value_id, self.file_scope)
             else:
                 self._scan(right, value_id, self.file_scope)
 
@@ -744,27 +737,29 @@ class _PythonExtractor:
             )
         )
         self._contains(self.file_id, alias_id, statement)
-        self._type_refs(statement.child_by_field_name("right"), alias_id)
+        self._type_refs(
+            statement.child_by_field_name("right"), alias_id, self.file_scope
+        )
 
     # --- привязки и типы ----------------------------------------------------------------
 
-    def binding(self, name: str) -> Binding:
+    def binding(self, name: str, scope: _Scope) -> Binding:
         """Привязка имени: импорт с модулем, объявление в модуле или ничего."""
         root = name.split(".", 1)[0]
-        imported = self.imports.get(root)
-        if imported is not None:
-            return {
-                "name": name,
-                "from": imported["from"],
-                "imported": imported["imported"],
-            }
+        for layer in scope.chain():
+            if (imported := layer.imports.get(root)) is not None:
+                return {
+                    "name": name,
+                    "from": imported["from"],
+                    "imported": imported["imported"],
+                }
         if root in self.top_level:
             return {"name": name, "local": True}
         return {"name": name}
 
-    def _known(self, name: str) -> Binding | None:
+    def _known(self, name: str, scope: _Scope) -> Binding | None:
         """Привязка имени, если оно импортировано или объявлено в модуле."""
-        binding = self.binding(name)
+        binding = self.binding(name, scope)
         return binding if ("from" in binding or "local" in binding) else None
 
     def _remember_element(
@@ -772,14 +767,16 @@ class _PythonExtractor:
     ) -> None:
         """Запомнить класс элемента для ``name: list[Foo]``, чтобы цикл по ней знал тип."""
         element = _element_type(annotation) if annotation is not None else None
-        binding = self._known(element) if element else None
+        binding = self._known(element, scope) if element else None
         if binding is not None:
             scope.elements[name] = binding
 
-    def _annotation_binding(self, annotation: TsNode | None) -> Binding | None:
+    def _annotation_binding(
+        self, annotation: TsNode | None, scope: _Scope
+    ) -> Binding | None:
         """Привязка класса из аннотации, если тип однозначен: ``Foo``, ``Foo | None``."""
         name = _single_type(annotation) if annotation is not None else None
-        return self._known(name) if name else None
+        return self._known(name, scope) if name else None
 
     def _value_binding(self, value: TsNode | None, scope: _Scope) -> Binding | None:
         """Тип значения: вызов класса ``Foo(...)`` или переменная с известным типом."""
@@ -791,14 +788,18 @@ class _PythonExtractor:
             return None
         function = value.child_by_field_name("function")
         dotted = _dotted(function) if function is not None else None
-        if dotted is None or not _looks_like_class(dotted):
+        if dotted is None:
+            return None
+        if (owner := scope.receiver_owner(dotted, class_only=True)) is not None:
+            return {"name": owner.qualified, "local": True}
+        if not _looks_like_class(dotted):
             return None
         nested = scope.function(dotted)
         if nested is not None:
             return {"name": nested, "local": True}
-        return self._known(dotted)
+        return self._known(dotted, scope)
 
-    def _type_refs(self, node: TsNode | None, source: str) -> None:
+    def _type_refs(self, node: TsNode | None, source: str, scope: _Scope) -> None:
         if node is None:
             return
         seen: set[str] = set()
@@ -809,22 +810,22 @@ class _PythonExtractor:
                 else [text(name_node)]
             )
             for name in names:
-                binding = self._known(name)
+                binding = self._known(name, scope)
                 if binding is not None and name not in seen:
                     seen.add(name)
                     self._ref(source, name, EdgeKind.REFERENCES, name_node, binding)
 
-    def _name_refs(self, node: TsNode | None, source: str) -> None:
+    def _name_refs(self, node: TsNode | None, source: str, scope: _Scope) -> None:
         """Ссылки на классы в выражении: ``except``, второй аргумент ``isinstance``."""
         if node is None:
             return
         for name_node in _names_in(node, strings=False):
             name = text(name_node)
-            binding = self._known(name)
+            binding = self._known(name, scope)
             if binding is not None:
                 self._ref(source, name, EdgeKind.REFERENCES, name_node, binding)
 
-    def _except_refs(self, clause: TsNode, source: str) -> None:
+    def _except_refs(self, clause: TsNode, source: str, scope: _Scope) -> None:
         for child in clause.named_children:
             if child.type == "block":
                 break
@@ -833,7 +834,7 @@ class _PythonExtractor:
                 if child.type == "as_pattern" and child.named_children
                 else child
             )
-            self._name_refs(target, source)
+            self._name_refs(target, source, scope)
 
     def _decorator_refs(
         self, decorators: list[TsNode], source: str, scope: _Scope
@@ -859,6 +860,8 @@ class _PythonExtractor:
     def _collect_assignments(self, body: TsNode, scope: _Scope) -> None:
         for node in walk(body, _DEFINITIONS | {"lambda"}):
             match node.type:
+                case "import_statement" | "import_from_statement":
+                    self._register_import(node, scope)
                 case (
                     "function_definition" | "class_definition" | "decorated_definition"
                 ):
@@ -871,7 +874,7 @@ class _PythonExtractor:
                         continue
                     if left.type == "identifier":
                         binding = self._annotation_binding(
-                            node.child_by_field_name("type")
+                            node.child_by_field_name("type"), scope
                         )
                         if binding is None:
                             binding = self._value_binding(
@@ -908,7 +911,7 @@ class _PythonExtractor:
                     pass
 
     def _scan(self, root: TsNode, source: str, scope: _Scope) -> None:
-        for node in [root, *walk(root, _DEFINITIONS)]:
+        for node in chain((root,), walk(root, _DEFINITIONS)):
             match node.type:
                 case "call":
                     self._call(node, source, scope)
@@ -917,9 +920,10 @@ class _PythonExtractor:
                 case "import_statement" | "import_from_statement":
                     self._import_refs(node, source)
                 case kind if kind in _EXCEPT:
-                    self._except_refs(node, source)
+                    self._except_refs(node, source, scope)
                 case "assignment":
-                    self._type_refs(node.child_by_field_name("type"), source)
+                    self._type_refs(node.child_by_field_name("type"), source, scope)
+                    self._method_property(node, scope)
                 case kind if kind in _DEFINITIONS and node is not root:
                     self._definition(node, source, scope, None)
                 case _:
@@ -937,7 +941,7 @@ class _PythonExtractor:
                 else []
             )
             if len(values) >= 2:
-                self._name_refs(values[1], source)
+                self._name_refs(values[1], source, scope)
         self._callee(function, source, scope)
 
     def _attribute(self, node: TsNode, source: str, scope: _Scope) -> None:
@@ -946,6 +950,9 @@ class _PythonExtractor:
         Только когда получатель — имя с известным классом: параметр с аннотацией, переменная
         с выведенным типом, ``self`` или ``cls``. Остальное было бы догадкой.
         """
+        receiver = node.child_by_field_name("object")
+        if receiver is None or receiver.type != "identifier":
+            return
         parent = node.parent
         if (
             parent is not None
@@ -953,9 +960,8 @@ class _PythonExtractor:
             and parent.child_by_field_name("function") == node
         ):
             return
-        receiver = node.child_by_field_name("object")
         attribute = node.child_by_field_name("attribute")
-        if receiver is None or attribute is None or receiver.type != "identifier":
+        if attribute is None:
             return
         name = text(receiver)
         owner = scope.receiver_owner(name)
@@ -976,13 +982,22 @@ class _PythonExtractor:
         """Ссылка на вызываемое: функцию, класс или метод с известным типом получателя."""
         if function.type == "identifier":
             name = text(function)
+            if (owner := scope.receiver_owner(name, class_only=True)) is not None:
+                self._ref(
+                    source,
+                    name,
+                    EdgeKind.INSTANTIATES,
+                    function,
+                    {"name": owner.qualified, "local": True},
+                )
+                return
             nested = scope.function(name)
             if nested is not None:
                 binding: Binding = {"name": nested, "local": True}
             elif scope.lookup(name)[0]:
                 return
             else:
-                binding = self.binding(name)
+                binding = self.binding(name, scope)
             kind = EdgeKind.INSTANTIATES if _looks_like_class(name) else EdgeKind.CALLS
             self._ref(source, name, kind, function, binding)
             return
@@ -1012,7 +1027,7 @@ class _PythonExtractor:
             elif known:
                 if variable is not None and len(parts) == 2:
                     context = {"recv": "type", "type": variable}
-            elif (imported := self._known(dotted)) is not None:
+            elif (imported := self._known(dotted, scope)) is not None:
                 context = imported
         kind = (
             EdgeKind.INSTANTIATES
@@ -1133,20 +1148,29 @@ def _parameter(parameter: TsNode) -> tuple[str | None, TsNode | None]:
 def _identifiers(node: TsNode | None) -> list[str]:
     if node is None:
         return []
-    return [text(child) for child in [node, *walk(node)] if child.type == "identifier"]
+    return [
+        text(child)
+        for child in chain((node,), walk(node))
+        if child.type == "identifier"
+    ]
 
 
 def _dotted(node: TsNode) -> str | None:
     """``a.b.c`` для цепочки имён; ``None``, если в цепочке вызов или индекс."""
     if node.type == "identifier":
         return text(node)
-    if node.type == "attribute":
+    parts: list[str] = []
+    while node.type == "attribute":
         receiver = node.child_by_field_name("object")
         attribute = node.child_by_field_name("attribute")
-        prefix = _dotted(receiver) if receiver is not None else None
-        if prefix is not None and attribute is not None:
-            return f"{prefix}.{text(attribute)}"
-    return None
+        if receiver is None or attribute is None:
+            return None
+        parts.append(text(attribute))
+        node = receiver
+    if node.type != "identifier":
+        return None
+    parts.append(text(node))
+    return ".".join(reversed(parts))
 
 
 def _dotted_name(decorator: TsNode) -> str:
@@ -1175,46 +1199,53 @@ def _decorators(decorators: list[TsNode]) -> tuple[dict[str, Any], ...]:
 
 def _single_type(node: TsNode) -> str | None:
     """Имя класса из аннотации, если тип однозначен: ``Foo``, ``Foo | None``, ``Optional[Foo]``."""
-    match node.type:
-        case "type":
-            return _single_type(node.named_children[0]) if node.named_children else None
-        case "identifier" | "attribute":
-            return _dotted(node)
-        case "string":
-            value = _string_value(node)
-            if value is None:
-                return None
-            parts = [
-                part.strip() for part in value.split("|") if part.strip() != "None"
-            ]
-            return parts[0] if len(parts) == 1 and _DOTTED.fullmatch(parts[0]) else None
-        case "binary_operator":
-            sides = [
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            ]
-            meaningful = [
-                side for side in sides if side is not None and side.type != "none"
-            ]
-            return _single_type(meaningful[0]) if len(meaningful) == 1 else None
-        case "generic_type" | "subscript":
-            head = node.named_children[0] if node.named_children else None
-            name = _dotted(head) if head is not None else None
-            if name is None:
-                return None
-            if name.rsplit(".", 1)[-1] in _TYPE_WRAPPERS:
-                arguments = [
-                    child
-                    for child in node.named_children[1:]
-                    if child.type != "comment"
+    while True:
+        match node.type:
+            case "type":
+                inner = node.named_child(0)
+            case "identifier" | "attribute":
+                return _dotted(node)
+            case "string":
+                value = _string_value(node)
+                if value is None:
+                    return None
+                parts = [
+                    part.strip() for part in value.split("|") if part.strip() != "None"
                 ]
-                inner = arguments[0] if arguments else None
+                return (
+                    parts[0]
+                    if len(parts) == 1 and _DOTTED.fullmatch(parts[0])
+                    else None
+                )
+            case "binary_operator":
+                sides = [
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ]
+                meaningful = [
+                    side for side in sides if side is not None and side.type != "none"
+                ]
+                inner = meaningful[0] if len(meaningful) == 1 else None
+            case "generic_type" | "subscript":
+                head = node.named_child(0)
+                name = _dotted(head) if head is not None else None
+                if name is None or name.rsplit(".", 1)[-1] not in _TYPE_WRAPPERS:
+                    return name
+                inner = next(
+                    (
+                        child
+                        for child in node.named_children[1:]
+                        if child.type != "comment"
+                    ),
+                    None,
+                )
                 if inner is not None and inner.type == "type_parameter":
-                    inner = inner.named_children[0] if inner.named_children else None
-                return _single_type(inner) if inner is not None else None
-            return name
-        case _:
+                    inner = inner.named_child(0)
+            case _:
+                return None
+        if inner is None:
             return None
+        node = inner
 
 
 def _element_type(node: TsNode) -> str | None:
@@ -1256,19 +1287,21 @@ def _element_type(node: TsNode) -> str | None:
 
 def _names_in(node: TsNode, *, strings: bool) -> Iterator[TsNode]:
     """Имена и цепочки ``a.b`` в выражении или аннотации; строки — отложенные аннотации."""
-    match node.type:
-        case "identifier":
-            yield node
-        case "attribute" if _dotted(node) is not None:
-            yield node
-        case "string":
-            if strings:
-                yield node
-        case "call" | "keyword_argument" | "lambda":
-            return
-        case _:
-            for child in node.named_children:
-                yield from _names_in(child, strings=strings)
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        match current.type:
+            case "identifier":
+                yield current
+            case "attribute" if _dotted(current) is not None:
+                yield current
+            case "string":
+                if strings:
+                    yield current
+            case "call" | "keyword_argument" | "lambda":
+                continue
+            case _:
+                stack.extend(reversed(current.named_children))
 
 
 def _looks_like_class(name: str) -> bool:

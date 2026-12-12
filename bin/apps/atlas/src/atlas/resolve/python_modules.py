@@ -35,7 +35,11 @@ class PythonModules:
             return self._relative(module, from_path)
         candidates = self._index.get(module)
         if candidates:
-            return _nearest(candidates, from_path)
+            return (
+                candidates[0]
+                if len(candidates) == 1
+                else _nearest(candidates, from_path)
+            )
         return None if module.split(".", 1)[0] in self._roots else EXTERNAL
 
     def submodule(self, package_path: str, name: str) -> str | None:
@@ -44,6 +48,18 @@ class PythonModules:
         if filename not in _INITS:
             return None
         return self._probe(posixpath.join(directory, name) if directory else name)
+
+    @cached_property
+    def max_depth(self) -> int:
+        """Верхняя граница числа частей имени модуля, включая запасные имена."""
+        return max(
+            (
+                path.count("/") + path.count(".")
+                for path in self._files
+                if path.endswith(_SUFFIXES)
+            ),
+            default=0,
+        )
 
     @cached_property
     def _index(self) -> dict[str, list[str]]:
@@ -57,18 +73,13 @@ class PythonModules:
         fallback: dict[str, list[str]] = {}
         for path in python:
             parts = path.rsplit(".", 1)[0].split("/")
+            directories = len(parts) - 1
             if parts[-1] == "__init__":
                 parts.pop()
-            directories = len(path.split("/")) - 1
-            top = next(
-                (
-                    i
-                    for i in range(directories)
-                    if "/".join(path.split("/")[: i + 1]) in packages
-                ),
-                None,
+            start = next(
+                (i for i in range(directories) if "/".join(parts[: i + 1]) in packages),
+                directories,
             )
-            start = top if top is not None else directories
             if parts[start:]:
                 primary.setdefault(".".join(parts[start:]), []).append(path)
             src = max(

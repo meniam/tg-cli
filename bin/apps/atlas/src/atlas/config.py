@@ -7,6 +7,7 @@
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -161,14 +162,16 @@ def load(config_path: Path) -> Config:
         raise AtlasError(f"Cannot read {config_path}: {error}") from error
     try:
         data = json.loads(raw_bytes)
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         raise AtlasError(f"{config_path}: invalid JSON: {error}") from error
 
     config_dir = config_path.parent
     obj = _object(data, "")
     _check_keys(obj, _TOP_KEYS, "")
+    if "$schema" in obj and not isinstance(obj["$schema"], str):
+        raise AtlasError("$schema: string expected")
     version = obj.get("version", SUPPORTED_VERSION)
-    if version != SUPPORTED_VERSION:
+    if type(version) is not int or version != SUPPORTED_VERSION:
         raise AtlasError(
             f"version: only {SUPPORTED_VERSION} is supported, got {version!r}"
         )
@@ -238,10 +241,13 @@ def load(config_path: Path) -> Config:
 
     identity_fields = _identity_fields(search.get("identity_fields", []))
 
+    # WHY: при пересечении масок первая область побеждает. sort_keys стирает
+    # порядок словаря, поэтому имена областей сохраняем и списком.
     paths_hash = hashlib.sha256(
         json.dumps(
             {
                 "paths": paths,
+                "scope_order": list(scopes),
                 "ansible": list(ansible_roots),
                 "root": str(root.resolve()),
             },
@@ -399,6 +405,10 @@ def _http_bridge(value: object, where: str) -> HttpBridge:
         _check_keys(rewrite, _REWRITE_KEYS, f"{where}.rewrite")
         rewrite_from = _string(rewrite.get("from"), f"{where}.rewrite.from")
         rewrite_to = _string(rewrite.get("to"), f"{where}.rewrite.to")
+        try:
+            re.compile(rewrite_from).sub(rewrite_to, "")
+        except (re.error, OverflowError, RecursionError, IndexError) as error:
+            raise AtlasError(f"{where}.rewrite: {error}") from error
     return HttpBridge(
         from_codebase=_string(obj["from_codebase"], f"{where}.from_codebase"),
         path_prefix=_string(obj["path_prefix"], f"{where}.path_prefix"),
@@ -433,6 +443,8 @@ def _list(value: object, where: str) -> list[Any]:
 def _string(value: object, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise AtlasError(f"{where}: non-empty string expected")
+    if "\0" in value or re.search(r"[\ud800-\udfff]", value):
+        raise AtlasError(f"{where}: invalid character in string")
     return value
 
 

@@ -4,12 +4,16 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["index", "paths"],
+  "anyOf": [
+    {"properties": {"paths": {"required": ["code"], "properties": {"code": {"minItems": 1}}}}},
+    {"properties": {"paths": {"required": ["docs"], "properties": {"docs": {"minItems": 1}}}}},
+    {"required": ["ansible"], "properties": {"ansible": {"required": ["roots"], "properties": {"roots": {"minItems": 1}}}}}
+  ],
   "properties": {
     "$schema": {"type": "string"},
     "version": {"const": 1},
     "root": {
-      "type": "string",
-      "minLength": 1,
+      "oneOf": [{"type": "string", "minLength": 1}, {"const": null}],
       "description": "Root of the analyzed project relative to .atlas.json; defaults to the file directory"
     },
     "index": {
@@ -42,7 +46,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "roots": {"$ref": "#/$defs/strings", "description": "Ansible directories (roles, playbooks, inventory); YAML and Jinja templates inside are analyzed even outside paths.code"}
+        "roots": {"$ref": "#/$defs/patterns", "description": "Ansible directories (roles, playbooks, inventory); YAML and Jinja templates inside are analyzed even outside paths.code"}
       }
     },
     "bridges": {
@@ -122,6 +126,9 @@
   },
   "$defs": {
     "strings": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "patterns": {"type": "array", "items": {"type": "string", "minLength": 1}}
+    "patterns": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(?:^|/)[.][.](?:/|$))"}
+    }
   }
 }

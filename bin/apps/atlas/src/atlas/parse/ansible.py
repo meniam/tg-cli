@@ -43,14 +43,14 @@ _ROLE_FILE: Final = re.compile(
     r"(?P<part>tasks|handlers|defaults|vars|meta|templates|files)/(?P<rest>.+)$"
 )
 _VARS_FILE: Final = re.compile(
-    r"(?:^|/)(?P<kind>group|host)_vars/(?P<owner>[^/.]+)(?:\.ya?ml$|/)"
+    r"(?:^|/)(?P<kind>group|host)_vars/(?P<owner>[^/]+)(?:\.ya?ml$|/)"
 )
 _INVENTORY_FILE: Final = re.compile(
     r"(?:^|/)inventor(?:y|ies)/(?:[^/]+/)*[^/]+\.ya?ml$"
 )
 _PLAYBOOK_DIR: Final = re.compile(r"^(?P<root>(?:.*/)?)playbooks/")
 _TEMPLATED: Final = re.compile(r"\{\{|\{%")
-_KEY_VALUE: Final = re.compile(r"(\w+)=(\S+)")
+_KEY_VALUE: Final = re.compile(r"(?<!\S)(\w+)=(\S+)")
 
 # Ключи задачи, которые не являются модулем.
 _TASK_KEYWORDS: Final = frozenset(
@@ -141,11 +141,16 @@ def layout(path: str) -> Layout:
             role["part"],
             role["rest"],
         )
+    inventory = _INVENTORY_FILE.search(path)
     variables = _VARS_FILE.search(path)
     if variables is not None:
-        return Layout(f"{variables['kind']}_vars", owner=variables["owner"])
-    if _INVENTORY_FILE.search(path):
-        return Layout("inventory")
+        return Layout(
+            f"{variables['kind']}_vars",
+            root=path[: (inventory or variables).start()],
+            owner=variables["owner"],
+        )
+    if inventory:
+        return Layout("inventory", root=path[: inventory.start()])
     playbook = _PLAYBOOK_DIR.match(path)
     root = playbook["root"].rstrip("/") if playbook else posixpath.dirname(path)
     return Layout("playbook", root)
@@ -176,7 +181,14 @@ def extract(path: str, source: bytes) -> FileExtract:
     try:
         document = yaml.compose(source.decode("utf-8"), Loader=_LOADER)
     except yaml.YAMLError as error:
-        raise ValueError(f"invalid YAML: {error}") from error
+        # WHY: в тексте ошибки PyYAML бывает строка с паролем из group_vars.
+        mark = getattr(error, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValueError(f"invalid YAML{location}") from None
+    if document is not None and (
+        (b"&" in source and b"*" in source) or b"\\u" in source or b"\\U" in source
+    ):
+        _check_yaml(document)
     extractor = _Extractor(path, where, lines, file_node)
     extractor.run(document)
     return FileExtract(
@@ -186,6 +198,42 @@ def extract(path: str, source: bytes) -> FileExtract:
         refs=tuple(extractor.refs),
         edges=tuple(extractor.edges),
     )
+
+
+def _check_yaml(document: yaml.Node) -> None:
+    """Проверить граф до обхода задач, переменных и инвентаря."""
+    # WHY: compose возвращает один узел для всех ссылок на якорь. Считаем
+    # стоимость повторных обходов без разворачивания ссылок. Учитываем и
+    # пустые узлы, и длинные строки, которые придётся разбирать как Jinja.
+    sizes: dict[yaml.Node, int | None] = {}
+    remaining = 4 * 1024 * 1024
+
+    def visit(node: yaml.Node) -> int:
+        nonlocal remaining
+        if node in sizes:
+            cached = sizes[node]
+            if cached is None:
+                raise ValueError("cyclic YAML alias")
+            remaining -= cached
+            if remaining < 0:
+                raise ValueError("YAML alias expansion limit exceeded")
+            return cached
+        sizes[node] = None
+        size = 64
+        if isinstance(node, yaml.ScalarNode):
+            # WHY: PyYAML допускает одиночный суррогат в escape-последовательности.
+            # SQLite не сможет записать такое имя в UTF-8.
+            size += len(node.value.encode("utf-8"))
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                size += visit(child)
+        elif isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                size += visit(key) + visit(value)
+        sizes[node] = size
+        return size
+
+    visit(document)
 
 
 def _file_node(path: str, line_count: int) -> Node:
@@ -238,6 +286,7 @@ class _Extractor:
     refs: list[Ref] = field(default_factory=list)
     edges: list[Edge] = field(default_factory=list)
     _ids: set[str] = field(default_factory=set)
+    _duplicates: dict[str, int] = field(default_factory=dict)
 
     def run(self, document: yaml.Node | None) -> None:
         self.nodes.append(self.file_node)
@@ -341,7 +390,7 @@ class _Extractor:
                 path=self.path,
                 language=Language.ANSIBLE,
                 start_line=_line(key_node),
-                end_line=_end(value),
+                end_line=max(_line(key_node), _end(value)),
                 docblock=self._leading_comment(_line(key_node)),
                 meta={"scope": scope_label, "type": _value_type(value)},
             )
@@ -388,7 +437,7 @@ class _Extractor:
                         path=self.path,
                         language=Language.ANSIBLE,
                         start_line=_line(key_node),
-                        end_line=_end(body),
+                        end_line=max(_line(key_node), _end(body)),
                         docblock=self._leading_comment(_line(key_node)),
                     )
                 )
@@ -420,7 +469,7 @@ class _Extractor:
                         path=self.path,
                         language=Language.ANSIBLE,
                         start_line=_line(key_node),
-                        end_line=_end(body),
+                        end_line=max(_line(key_node), _end(body)),
                         meta={"address": address} if address else {},
                     )
                 )
@@ -817,6 +866,14 @@ class _Extractor:
         """Одинаковые имена в одном файле различаются суффиксом строки."""
         if identifier in self._ids:
             identifier = f"{identifier}#{line}"
+            # WHY: псевдонимы YAML и задачи в одну строку делят номер строки.
+            if identifier in self._ids:
+                base = identifier
+                index = self._duplicates.get(base, 1)
+                while identifier in self._ids:
+                    index += 1
+                    identifier = f"{base}#{index}"
+                self._duplicates[base] = index
         self._ids.add(identifier)
         return identifier
 
@@ -873,7 +930,8 @@ def _scan(
         Тройки «текст, строка, выражение».
     """
     if isinstance(node, yaml.ScalarNode):
-        yield str(node.value), _line(node), expression
+        if node.tag not in {"!vault", "!unsafe"}:
+            yield str(node.value), _line(node), expression
     elif isinstance(node, yaml.SequenceNode):
         for item in node.value:
             yield from _scan(item, expression=expression)
@@ -969,7 +1027,7 @@ def _module_of(items: dict[str, tuple[yaml.Node, yaml.Node]]) -> str | None:
                 inner = {k: v for k, _, v in _items(value)}
                 return _scalar(inner.get("module"))
             text = _scalar(value)
-            return text.split()[0] if text else None
+            return text.split(maxsplit=1)[0] if text and not text.isspace() else None
         if key not in _TASK_KEYWORDS and not key.startswith("with_"):
             return key
     return None

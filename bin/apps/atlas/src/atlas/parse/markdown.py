@@ -8,26 +8,28 @@
 
 import posixpath
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from urllib.parse import unquote
 
 # Шапка без закрывающей ``---`` в первых ста строках шапкой не считается, как в ``text.frontmatter``.
 _FRONTMATTER_LINES = 100
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_FENCE = re.compile(r"^\s*(```|~~~)")
-_CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
+_HEADING = re.compile(r"^ {0,3}#{1,6}\s++(.+)")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_TICKS = re.compile(r"`+")
 # ``[[Цель#Якорь|подпись]]`` и вставка ``![[Цель]]``; в таблице вертикальная черта экранируется.
-_WIKILINK = re.compile(r"(!?)\[\[([^\[\]]*?)\]\]")
-_PATH_LINK = re.compile(
-    r"(!?)\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+_LINK = re.compile(
+    r"(?<!\\)(!?)\[(?:\[([^\[\]]*+)\]\]|"
+    r"[^\[\]]*+\]\(\s*+(?:<([^<>]++)>|((?:[^()\s]++|\([^()]*+\))++))"
+    r"""(?:\s++(?:"[^"]*+"|'[^']*+'))?\s*+\))"""
 )
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _TAG = re.compile(r"(?<![\w#&/\\])#([\w/-]+)")
 _BLOCK_ID = re.compile(r"(?:^|\s)\^([A-Za-z0-9-]+)\s*$")
-_HEADER_KEY = re.compile(r"^(\w[\w-]*)\s*:\s*(.*?)\s*$")
-_LIST_ITEM = re.compile(r"^\s*-\s+(.*?)\s*$")
+_HEADER_KEY = re.compile(r"^(\w[\w-]*)\s*:\s*(.*)")
+_LIST_ITEM = re.compile(r"^\s*-\s+(.*)")
 _ALIAS_KEYS = frozenset({"aliases", "alias"})
 _TAG_KEYS = frozenset({"tags", "tag"})
+_MAX_TAG_PARENTS = 64
 _HEADING_NOISE = re.compile(r"[#^|:\[\]*_`~-]")
 _BLANKS = re.compile(r"\s+")
 
@@ -63,6 +65,9 @@ class Scan:
     blocks: tuple[str, ...]
     # Строки для поиска: тот же счёт строк, комментарии ``%%...%%`` вычеркнуты.
     search_lines: tuple[str, ...]
+    # Адреса для поиска, включая внешние ссылки, но без якорей.
+    relations: tuple[str, ...]
+    header_end: int
 
 
 def heading_key(text: str) -> str:
@@ -85,37 +90,58 @@ def scan(path: str, text: str) -> Scan:
     Returns:
         Ссылки, теги, псевдонимы, заголовки, блоки и строки для поиска.
     """
-    lines = text.splitlines()
+    return scan_lines(path, text.splitlines())
+
+
+def scan_lines(path: str, lines: list[str]) -> Scan:
+    """Разобрать строки, уже подготовленные для нарезки на записи поиска."""
     header_end = _header_end(lines)
     links: list[Link] = []
+    relations: set[str] = set()
     tags: set[str] = set()
     headings: list[tuple[int, str]] = []
     blocks: list[str] = []
     search_lines: list[str] = []
-    in_fence = False
+    fence = ""
     in_comment = False
     for number, raw in enumerate(lines, start=1):
-        if _FENCE.match(raw) and not in_comment:
-            in_fence = not in_fence
-            search_lines.append(raw)
-            continue
-        if in_fence:
+        if not in_comment and (marker := _FENCE.match(raw)):
+            run = marker.group(1)
+            if fence:
+                # WHY: в примере может быть свой блок с тремя кавычками внутри четырёх.
+                if run.startswith(fence) and not raw[marker.end() :].strip():
+                    fence = ""
+            elif run[0] == "~" or "`" not in raw[marker.end() :]:
+                fence = run
+        if fence or not raw:
             search_lines.append(raw)
             continue
         visible, searchable, in_comment = _strip_comments(raw, in_comment)
         search_lines.append(searchable)
-        in_header = number <= header_end
-        code_free = _CODE_SPAN.sub(lambda m: " " * len(m.group(0)), visible)
-        found, rest = _links(path, code_free, number)
-        links.extend(found)
-        if in_header:
-            continue
-        if (heading := _HEADING.match(visible)) is not None:
-            headings.append((number, heading.group(2).strip()))
-        if (block := _BLOCK_ID.search(visible)) is not None:
+        if (
+            number > header_end
+            and "#" in visible
+            and (heading := _HEADING.match(visible))
+        ):
+            title = heading.group(1).rstrip()
+            stem = title.rstrip("#")
+            headings.append(
+                (number, stem.rstrip() if stem.endswith((" ", "\t")) else title)
+            )
+        if (
+            number > header_end
+            and "^" in visible
+            and (block := _BLOCK_ID.search(visible))
+        ):
             blocks.append(block.group(1).lower())
-        tags.update(_body_tags(rest))
-    header = _header_lists(lines[1 : header_end - 1]) if header_end else {}
+        if "[" not in visible and "#" not in visible:
+            continue
+        plain = _mask_code(visible) if "`" in visible else visible
+        if "[" in plain and "]" in plain:
+            plain = _links(path, plain, number, links, relations)
+        if number > header_end and "#" in plain:
+            tags.update(_body_tags(plain))
+    header = _header_lists(search_lines[1 : header_end - 1]) if header_end else {}
     tags.update(header.get("tags", ()))
     return Scan(
         tuple(links),
@@ -124,6 +150,8 @@ def scan(path: str, text: str) -> Scan:
         tuple(headings),
         tuple(dict.fromkeys(blocks)),
         tuple(search_lines),
+        tuple(sorted(relations)),
+        header_end,
     )
 
 
@@ -148,7 +176,7 @@ def _strip_comments(line: str, in_comment: bool) -> tuple[str, str, bool]:
         return line, line, False
     # WHY: `%%` в отрезке кода (`` `%%` ``) обычный текст; без маски одиночный маркер спрятал
     # бы от разбора и поиска весь остаток документа.
-    masked = _CODE_SPAN.sub(lambda m: "\0" * len(m.group(0)), line)
+    masked = _mask_code(line) if "`" in line else line
     visible: list[str] = []
     searchable: list[str] = []
     position = 0
@@ -167,42 +195,54 @@ def _strip_comments(line: str, in_comment: bool) -> tuple[str, str, bool]:
     return "".join(visible), " ".join(searchable), in_comment
 
 
-def _links(path: str, line: str, number: int) -> tuple[list[Link], str]:
-    """Ссылки строки и сама строка без них: теги ищутся только в обычном тексте.
+def _mask_code(line: str) -> str:
+    """Заменить код пробелами, сохранив столбцы и непарные обратные кавычки."""
+    # WHY: для каждой длины заранее знаем, есть ли пара дальше. Иначе на строке из
+    # непарных серий разной длины поиск пары каждый раз перечитывает весь хвост.
+    last = {m.end() - m.start(): m.start() for m in _TICKS.finditer(line)}
+    parts: list[str] = []
+    width = start = position = 0
+    for match in _TICKS.finditer(line):
+        size = match.end() - match.start()
+        if not width and match.start() < last[size]:
+            start, width = match.start(), size
+        elif width == size:
+            parts.append(line[position:start])
+            parts.append(" " * (match.end() - start))
+            position, width = match.end(), 0
+    if not parts:
+        return line
+    parts.append(line[position:])
+    return "".join(parts)
 
-    Returns:
-        Найденные ссылки и строка, где ссылки заменены пробелами.
-    """
-    found: list[Link] = []
-    blank = list(line)
 
-    def wipe(match: re.Match[str]) -> None:
-        blank[match.start() : match.end()] = " " * (match.end() - match.start())
+def _links(
+    path: str, line: str, number: int, links: list[Link], relations: set[str]
+) -> str:
+    """Собрать ссылки по порядку и убрать их из текста перед поиском тегов."""
 
-    for match in _WIKILINK.finditer(line):
-        wipe(match)
-        link = _wikilink(match.group(2), embed=bool(match.group(1)))
+    def collect(match: re.Match[str]) -> str:
+        embed = bool(match.group(1))
+        col = match.start() + 1
+        if match.group(2) is not None:
+            link = _wikilink(match.group(2), embed=embed, line=number, col=col)
+        else:
+            raw = match.group(3) or match.group(4)
+            if target := raw.partition("#")[0]:
+                relations.add(target)
+            link = _path_link(path, raw, embed=embed, line=number, col=col)
         if link is not None:
-            found.append(_at(link, number, match.start() + 1))
-    for match in _PATH_LINK.finditer(line):
-        wipe(match)
-        link = _path_link(
-            path, match.group(2) or match.group(3), embed=bool(match.group(1))
-        )
-        if link is not None:
-            found.append(_at(link, number, match.start() + 1))
-    return found, "".join(blank)
+            links.append(link)
+        return " "
+
+    return _LINK.sub(collect, line)
 
 
-def _at(link: Link, line: int, col: int) -> Link:
-    return replace(link, line=line, col=col)
-
-
-def _wikilink(inner: str, *, embed: bool) -> Link | None:
+def _wikilink(inner: str, *, embed: bool, line: int, col: int) -> Link | None:
     r"""``Цель#Якорь|подпись`` → ссылка; пустая цель без якоря ссылкой не считается.
 
-    >>> _wikilink("Заметка#Раздел\\|подпись", embed=False)
-    Link(target='Заметка', anchor='Раздел', wiki=True, embed=False, line=0, col=0)
+    >>> _wikilink("Заметка#Раздел\\|подпись", embed=False, line=1, col=1)
+    Link(target='Заметка', anchor='Раздел', wiki=True, embed=False, line=1, col=1, alt='')
 
     Returns:
         Ссылка или ``None``.
@@ -216,10 +256,10 @@ def _wikilink(inner: str, *, embed: bool) -> Link | None:
         anchor = anchor.rpartition("#")[2].strip()
     if not target and not anchor:
         return None
-    return Link(target, anchor, True, embed, 0, 0)
+    return Link(target, anchor, True, embed, line, col)
 
 
-def _path_link(path: str, raw: str, *, embed: bool) -> Link | None:
+def _path_link(path: str, raw: str, *, embed: bool, line: int, col: int) -> Link | None:
     """Ссылка ``[текст](путь#якорь)``: внешние адреса и каталоги пропускаются.
 
     Returns:
@@ -227,8 +267,11 @@ def _path_link(path: str, raw: str, *, embed: bool) -> Link | None:
     """
     if _SCHEME.match(raw) or raw.startswith("//"):
         return None
-    target, _, anchor = unquote(raw).partition("#")
-    if target.endswith("/"):
+    # WHY: ``%23`` и ``%3F`` в имени файла не разделяют адрес на части.
+    address, _, fragment = raw.partition("#")
+    target = unquote(address.partition("?")[0])
+    anchor = unquote(fragment).strip()
+    if target.endswith("/") or posixpath.basename(target) in {".", ".."}:
         return None
     alt = ""
     if target:
@@ -237,7 +280,7 @@ def _path_link(path: str, raw: str, *, embed: bool) -> Link | None:
         else:
             joined = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
             rooted = posixpath.normpath(target)
-            if not rooted.startswith(".") and rooted != joined:
+            if not rooted.startswith("../") and rooted != joined:
                 alt = rooted
         target = joined
         # WHY: ссылка без расширения ведёт в заметку: ``[x](Заметка)``.
@@ -247,7 +290,7 @@ def _path_link(path: str, raw: str, *, embed: bool) -> Link | None:
             alt += ".md"
     elif not anchor:
         return None
-    return Link(target, anchor.strip(), False, embed, 0, 0, alt)
+    return Link(target, anchor, False, embed, line, col, alt)
 
 
 def _body_tags(text: str) -> set[str]:
@@ -271,8 +314,15 @@ def _with_parents(tags: set[str]) -> set[str]:
     """Вложенный тег ``a/b`` включает ``a``: поиск по ``a`` находит и ``a/b``."""
     result = set(tags)
     for tag in tags:
-        parts = tag.split("/")
-        result.update("/".join(parts[:size]) for size in range(1, len(parts)))
+        # WHY: для очень глубокого тега сумма длин всех префиксов растёт квадратично.
+        # Полный тег остаётся в индексе независимо от глубины.
+        offset = 0
+        for _ in range(_MAX_TAG_PARENTS):
+            slash = tag.find("/", offset)
+            if slash < 0:
+                break
+            result.add(tag[:slash])
+            offset = slash + 1
     return result
 
 
@@ -290,7 +340,7 @@ def _header_lists(block: list[str]) -> dict[str, list[str]]:
         if header is None or header.group(1).lower() not in _ALIAS_KEYS | _TAG_KEYS:
             continue
         key = "aliases" if header.group(1).lower() in _ALIAS_KEYS else "tags"
-        value = header.group(2)
+        value = header.group(2).rstrip()
         if value:
             items = value.strip("[]").split(",")
         else:

@@ -6,15 +6,24 @@
 """
 
 import re
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-_SEGMENT: Final = re.compile(r"\{\{(.*?)\}\}|\{%[-+]?(.*?)[-+]?%\}", re.DOTALL)
-_STRING: Final = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+_OPEN: Final = re.compile(r"\{[{%#]")
+_END_RAW: Final = re.compile(r"\{%[-+]?\s*endraw\s*[-+]?%\}")
+_END: Final = re.compile(r"['\"]|\}\}|%\}")
+# WHY: незакрытая строка занимает остаток выражения. Иначе поиск заново
+# обходит этот хвост от каждой экранированной кавычки в условии when.
+_STRING: Final = re.compile(r"""'(?:\\.|[^'\\])*+'?|"(?:\\.|[^"\\])*+"?""", re.DOTALL)
 _FILTER: Final = re.compile(r"\|\s*[A-Za-z_]\w*")
-_TEST: Final = re.compile(r"\bis\s+(?:not\s+)?[A-Za-z_]\w*(?:\s*\([^()]*\))?")
+_TEST: Final = re.compile(r"\bis\s+(?:not\s+)?[A-Za-z_]\w*")
 _IDENT: Final = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\b(?!\s*\()")
-_FOR: Final = re.compile(r"^\s*for\s+(.+?)\s+in\s+(.+)$", re.DOTALL)
-_SET: Final = re.compile(r"^\s*set\s+([\w\s,]+?)\s*=\s*(.+)$", re.DOTALL)
+_SIMPLE: Final = re.compile(r" *([A-Za-z_]\w*) *")
+_TARGET: Final = r"(\w+(?:\s*,\s*\w+)*)"
+_FOR: Final = re.compile(r"\s*for\s+" + _TARGET + r"\s+in\s+")
+_SET: Final = re.compile(r"\s*set\s+" + _TARGET + r"\s*=")
 _STATEMENT: Final = re.compile(
     r"^\s*(if|elif|for|set|macro|call|with|include|import|from)\b"
 )
@@ -50,48 +59,99 @@ def uses(text: str, *, expression: bool = False) -> list[tuple[str, int]]:
     Returns:
         Пары «имя, строка» в порядке появления, без повторов имени.
     """
-    segments: list[tuple[str, int, bool]] = []
-    if expression:
-        segments.append((text, 0, False))
-    else:
-        for match in _SEGMENT.finditer(text):
-            line = text.count("\n", 0, match.start())
-            body = match.group(1)
-            if body is not None:
-                segments.append((body, line, False))
-            else:
-                segments.append((match.group(2), line, True))
-    local: set[str] = set()
-    for body, _, statement in segments:
-        if statement:
-            local.update(_bound(body))
+    if not expression and "{" not in text:
+        return []
     found: dict[str, int] = {}
-    for body, line, statement in segments:
-        for name in _names(_expression(body) if statement else body):
+    local: set[str] = set()
+    loops: list[set[str]] = []
+    segments = ((text, 0, False),) if expression else _segments(text)
+    for segment, start, statement in segments:
+        body, line = segment, start
+        binding = None
+        if statement:
+            if body.strip() == "endfor" and loops:
+                local.difference_update(loops.pop())
+                continue
+            binding = _FOR.match(body) or _SET.match(body)
+            prefix = binding or _STATEMENT.match(body)
+            if prefix is None:
+                continue
+            line += body.count("\n", 0, prefix.end())
+            body = body[prefix.end() :]
+        for name, offset in _names(body):
             if name not in _SKIP and name not in local:
-                found.setdefault(name, line)
+                found.setdefault(name, line + offset)
+        # WHY: правая часть set и источник for читают имена из внешней области.
+        if binding:
+            if binding.re is _FOR:
+                loops.append(set())
+            for part in binding[1].split(","):
+                name = part.strip()
+                if name not in local:
+                    local.add(name)
+                    if loops:
+                        loops[-1].add(name)
     return list(found.items())
 
 
-def _bound(statement: str) -> set[str]:
-    """Имена, которые оператор шаблона объявляет сам: цель `for` и левая часть `set`."""
-    matched = _FOR.match(statement) or _SET.match(statement)
-    if matched is None:
-        return set()
-    return {part.strip() for part in matched.group(1).split(",") if part.strip()}
+def _closing(text: str, cursor: int, closing: str) -> int:
+    """Найти конец вставки, пропуская разделители внутри строк."""
+    while token := _END.search(text, cursor):
+        if token[0] == closing:
+            return token.start()
+        if token[0] in {"'", '"'}:
+            quoted = _STRING.match(text, token.start())
+            if quoted is None:
+                return -1
+            cursor = quoted.end()
+        else:
+            cursor = token.end()
+    return -1
 
 
-def _expression(statement: str) -> str:
-    """Часть оператора, которая читает значения: условие `if` или правая часть `for`, `set`."""
-    for pattern in (_FOR, _SET):
-        matched = pattern.match(statement)
-        if matched is not None:
-            return matched.group(2)
-    if _STATEMENT.match(statement):
-        return _STATEMENT.sub("", statement, count=1)
-    return ""
+def _segments(text: str) -> Iterator[tuple[str, int, bool]]:
+    """Вставки шаблона без комментариев и блоков raw."""
+    pos = line = 0
+    while opening := _OPEN.search(text, pos):
+        start = opening.end()
+        if opening[0] == "{#":
+            end = text.find("#}", start)
+            if end < 0:
+                return
+            end += 2
+        else:
+            statement = opening[0] == "{%"
+            close = _closing(text, start, "%}" if statement else "}}")
+            if close < 0:
+                return
+            end = close + 2
+            body = text[start:close]
+            if statement:
+                body = body.strip("-+")
+            if statement and body.strip() == "raw":
+                raw = _END_RAW.search(text, end)
+                if raw is None:
+                    return
+                end = raw.end()
+            else:
+                yield body, line + text.count("\n", pos, start), statement
+        # WHY: пересчёт от начала шаблона для каждой вставки квадратичен.
+        line += text.count("\n", pos, end)
+        pos = end
 
 
-def _names(expression: str) -> list[str]:
-    cleaned = _TEST.sub(" ", _FILTER.sub("|", _STRING.sub('""', expression)))
-    return _IDENT.findall(cleaned)
+def _mask(match: re.Match[str]) -> str:
+    # WHY: разделитель отличает фильтр с аргументом от вызова функции.
+    return "|" + "\n" * match[0].count("\n")
+
+
+def _names(expression: str) -> Iterator[tuple[str, int]]:
+    if simple := _SIMPLE.fullmatch(expression):
+        yield simple[1], 0
+        return
+    cleaned = _TEST.sub(_mask, _FILTER.sub(_mask, _STRING.sub(_mask, expression)))
+    pos = line = 0
+    for match in _IDENT.finditer(cleaned):
+        line += cleaned.count("\n", pos, match.start())
+        pos = match.end()
+        yield match[1], line

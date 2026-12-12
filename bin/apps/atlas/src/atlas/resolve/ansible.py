@@ -4,9 +4,11 @@ from typing import TYPE_CHECKING
 
 from atlas.model import NodeKind, Provenance, RefStatus
 from atlas.resolve.common import _EXTERNAL, _UNRESOLVED, BaseResolver, Resolution
+lazy from atlas.parse.ansible import layout
 
 if TYPE_CHECKING:
     from atlas.records import NodeRow, RefRow
+    from atlas.resolve.index import NodeIndex
 
 _MEMBER_KINDS = {
     "member-role": NodeKind.ROLE,
@@ -18,6 +20,10 @@ _INVENTORY_KINDS = frozenset({NodeKind.GROUP, NodeKind.HOST})
 
 class AnsibleResolver(BaseResolver):
     """Разрешение ссылок языка ansible по ключу ``ansible`` в контексте ссылки."""
+
+    def __init__(self, index: NodeIndex) -> None:
+        super().__init__(index)
+        self._ranked: dict[tuple[str, str, str], list[NodeRow]] = {}
 
     def resolve(self, ref: RefRow) -> Resolution:
         """Разрешить ссылку Ansible."""
@@ -61,7 +67,7 @@ class AnsibleResolver(BaseResolver):
         found = [
             n
             for n in self._lower_qn(name)
-            if n.language == "ansible" and n.kind in kinds
+            if n.language == "ansible" and n.kind in kinds and n.name == name
         ]
         if not found:
             # WHY: имя с точкой — роль коллекции (`community.general.x`), её нет в репозитории.
@@ -70,33 +76,40 @@ class AnsibleResolver(BaseResolver):
 
     def _handler(self, ref: RefRow, scope: str, root: str) -> Resolution:
         """Handler по имени в круге роли или плея; затем единственный с таким именем в корне."""
-        wanted = ref.name.lower()
+        qualified = f"{scope}: {ref.name}"
         same_scope = [
             n
-            for n in self._lower_qn(f"{scope}: {ref.name}")
-            if n.kind == NodeKind.HANDLER
+            for n in self._lower_qn(qualified)
+            if n.kind == NodeKind.HANDLER and n.qualified_name == qualified
         ]
         if same_scope:
             return self._pick(same_scope, root, "ansible.handler")
         found = [
             n
             for n in super()._named(ref.name, self._codebase_of(ref.path))
-            if n.kind == NodeKind.HANDLER and n.name.lower() == wanted
+            if n.kind == NodeKind.HANDLER
         ]
         if not found:
             return _UNRESOLVED
         return self._pick(found, root, "ansible.handler.name")
 
     def _definitions(self, ref: RefRow) -> list[NodeRow]:
-        named = super()._named(ref.name, self._codebase_of(ref.path))
-        return sorted(
-            (
-                n
-                for n in named
-                if n.kind == NodeKind.VARIABLE and n.language == "ansible"
-            ),
-            key=lambda n: (_rank(n), n.path, n.start_line),
-        )
+        codebase = self._codebase_of(ref.path)
+        # WHY: _named регистрирует зависимость для каждого файла, а сортировка
+        # определений в сотнях host_vars нужна один раз на снимок.
+        named = self._named(ref.name, codebase)
+        root = str(ref.context.get("root", ""))
+        key = codebase, root, ref.name
+        if key in self._ranked:
+            return self._ranked[key]
+        found = [
+            n for n in named if n.kind == NodeKind.VARIABLE and n.language == "ansible"
+        ]
+        if len(found) > 1:
+            found = _prefer_root(found, root)
+            found.sort(key=lambda n: (_rank(n), n.path, n.start_line))
+            self._ranked[key] = found
+        return found
 
     def _variable(self, ref: RefRow, role: str) -> Resolution:
         # WHY: имени без определения в проекте нет (факт Ansible, `register`, цикл), такая
@@ -104,12 +117,13 @@ class AnsibleResolver(BaseResolver):
         found = self._definitions(ref)
         if not found:
             return _EXTERNAL
-        own = [
-            n
-            for n in found
-            if role and n.meta.get("scope", "").startswith(f"role:{role}:")
-        ]
-        target = (own or found)[0]
+        own = None
+        if role:
+            prefix = f"role:{role}:"
+            own = next(
+                (n for n in found if n.meta.get("scope", "").startswith(prefix)), None
+            )
+        target = own or found[0]
         return Resolution(
             RefStatus.RESOLVED,
             target,
@@ -134,15 +148,20 @@ class AnsibleResolver(BaseResolver):
         )
 
     def _pick(self, found: list[NodeRow], root: str, via: str) -> Resolution:
-        if len(found) > 1:
-            same_root = [n for n in found if n.meta.get("root", root) == root]
-            if same_root:
-                found = same_root
+        found = _prefer_root(found, root)
         if len(found) == 1:
             return Resolution(
                 RefStatus.RESOLVED, found[0], Provenance.RESOLVED, 0.95, via
             )
         return self._ambiguous(found)
+
+
+def _prefer_root(found: list[NodeRow], root: str) -> list[NodeRow]:
+    # WHY: в meta корень записан только у роли. У handlers, переменных и
+    # инвентаря его можно восстановить по пути, если есть тёзки.
+    if len(found) < 2:
+        return found
+    return [node for node in found if layout(node.path).root == root] or found
 
 
 def _rank(node: NodeRow) -> int:

@@ -1,9 +1,7 @@
 """Пересборка слоя фреймворков в базе: чтение графа, правила, запись маршрутов и рёбер.
 
-Слой строится целиком заново после каждой синхронизации, которая что-то изменила: узлы
-``route`` удаляются вместе с их рёбрами, затем правила Symfony, API Platform и Next.js
-создают их снова, а HTTP-мост связывает вызовы с маршрутами. Ключ маршрута стабилен
-(``route:путь-файла:имя``), поэтому ответы между пересборками не меняются.
+При правке PHP меняются маршруты Symfony и API Platform, при правке JS/TS — Next.js.
+Мосту нужны маршруты обеих сторон, в том числе оставшиеся от прошлого прохода.
 """
 
 import hashlib
@@ -12,9 +10,10 @@ import posixpath
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from atlas.frameworks import http, nextjs, symfony
 from atlas.model import EdgeKind, NodeKind, Provenance
+from atlas.scan import is_project_path
 from atlas.store.db import dumps
+lazy from atlas.frameworks import http, nextjs, symfony
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -61,58 +60,109 @@ def codebases(markers: Iterable[str]) -> list[str]:
     return sorted({posixpath.dirname(marker) or "." for marker in markers} | {"."})
 
 
-def input_digest(root: Path, bases: Iterable[str]) -> str:
-    """Отпечаток конфигурации фреймворков: размер и mtime каждого входного файла."""
-    parts: list[str] = []
+def input_digests(
+    config: Config, bases: Iterable[str], store: Store
+) -> tuple[str, str]:
+    """Отпечатки конфигураций Symfony и Next.js, включая вложенные YAML прошлого обхода."""
+    root = config.root
+    php = {
+        root / name for name in json.loads(store.get_meta("framework_imports") or "[]")
+    }
+    js: set[Path] = set()
     for base in bases:
         directory = root / base
-        for path in (*symfony.input_files(directory), *nextjs.input_files(directory)):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            parts.append(
-                f"{path.relative_to(root).as_posix()}:{stat.st_size}:{stat.st_mtime_ns}"
-            )
+        if not is_project_path(root, directory):
+            continue
+        php.update(symfony.input_files(directory))
+        js.update(nextjs.input_files(directory))
+    return _digest(root, php) + dumps(config.symfony_apps), _digest(root, js)
+
+
+def _digest(root: Path, paths: set[Path]) -> str:
+    parts: list[str] = []
+    for path in paths:
+        if not is_project_path(root, path):
+            continue
+        try:
+            stat = path.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        parts.append(
+            f"{path.relative_to(root).as_posix()}:{stat.st_size}:{stat.st_mtime_ns}"
+        )
     return hashlib.sha256("\n".join(sorted(parts)).encode()).hexdigest()
 
 
-def rebuild(store: Store, config: Config, bases: Iterable[str]) -> LayerReport:
-    """Удалить и заново построить маршруты и рёбра фреймворков."""
-    store.execute("DELETE FROM nodes WHERE kind = ?", (NodeKind.ROUTE,))
-    store.execute("DELETE FROM edges WHERE provenance = ?", (Provenance.FRAMEWORK,))
-    # WHY: догадки моста — эвристические рёбра; их цели-маршруты уже удалены каскадом,
-    # удаление по правилу страхует от ребра, пережившего смену схемы слоя.
+def rebuild(
+    store: Store, config: Config, bases: Iterable[str], *, php: bool, js: bool
+) -> LayerReport:
+    """Обновить затронутые маршруты и сопоставить вызовы с полным набором целей."""
+    # WHY: удаление маршрута каскадно удаляет его связи. Запрос мог сменить
+    # цель с сохранённого маршрута на новый, поэтому мост пересчитывается целиком.
+    if php:
+        store.execute("DELETE FROM nodes WHERE kind = 'route' AND language = 'php'")
+    if js:
+        store.execute(
+            "DELETE FROM nodes WHERE kind = 'route' AND language IN ('typescript','tsx','javascript')"
+        )
+    store.execute(
+        "DELETE FROM edges WHERE provenance = 'framework' AND kind = 'requests'"
+    )
     store.delete_edges_by_via("http.template-candidates")
     specs: list[tuple[str, RouteSpec]] = []
+    imports: set[Path] = set()
+    bases = tuple(bases)
     for base in bases:
         directory = config.root / base
-        if symfony.detect(directory):
-            contours = symfony.read_contours(directory, config.symfony_apps)
+        if not is_project_path(config.root, directory):
+            continue
+        if php and symfony.detect(directory):
+            contours = symfony.read_contours(
+                directory, config.symfony_apps, inputs=imports
+            )
             classes, constants = _php_classes(store, base, contours)
             specs += [
                 (base, spec)
                 for spec in symfony.routes(contours, classes, constants, base)
             ]
-        if nextjs.detect(directory):
+        if js and nextjs.detect(directory):
             specs += [
                 (base, spec) for spec in nextjs.routes(base, _next_files(store, base))
             ]
+    if php:
+        store.set_meta(
+            "framework_imports",
+            json.dumps(
+                sorted(path.relative_to(config.root).as_posix() for path in imports)
+            ),
+        )
+        store.set_meta("symfony_inputs", input_digests(config, bases, store)[0])
     written = _write_routes(store, specs)
-    edges = _write_targets(store, written)
+    _write_targets(store, written)
+    endpoints: list[http.Endpoint] = []
+    routes = 0
+    for node, base, raw in store.execute(
+        "SELECT id, codebase, meta FROM nodes WHERE kind = 'route' ORDER BY key"
+    ):
+        routes += 1
+        meta = json.loads(raw)
+        if meta.get("type") != "page":
+            endpoints.append(
+                http.Endpoint(
+                    node=node,
+                    path=meta["path"],
+                    methods=tuple(meta["methods"]),
+                    codebase=base,
+                    apps=tuple(meta.get("apps", ())),
+                )
+            )
+    edges = store.execute(
+        "SELECT count(*) FROM nodes n JOIN edges e ON e.source=n.id "
+        "WHERE n.kind='route' AND e.provenance='framework'"
+    ).fetchone()[0]
     report = http.link(
         _calls(store),
-        [
-            http.Endpoint(
-                node=node,
-                path=spec.path,
-                methods=spec.methods,
-                codebase=base,
-                apps=spec.apps,
-            )
-            for node, _, base, spec in written
-            if spec.meta.get("type") != "page"
-        ],
+        endpoints,
         config.http_bridges,
         config.http_wrappers,
     )
@@ -131,7 +181,7 @@ def rebuild(store: Store, config: Config, bases: Iterable[str]) -> LayerReport:
         for item in report.links
     )
     return LayerReport(
-        routes=len(written),
+        routes=routes,
         edges=edges,
         requests=sum(1 for item in report.links if not item.guess),
         guessed_requests=report.guessed,
@@ -152,80 +202,81 @@ def _php_classes(
         for contour in contours
         for route in contour.routes
     }
-    rows = store.execute(
-        "SELECT key, qualified_name, path, start_line, attributes FROM nodes "
-        "WHERE codebase = ? AND language = 'php' AND kind IN ('class', 'enum') "
-        "AND attributes IS NOT NULL",
-        (base,),
-    ).fetchall()
-    classes: dict[str, dict[str, Any]] = {
-        str(qualified).lower(): {
-            "key": key,
-            "fqcn": qualified,
-            "path": path,
-            "line": line,
-            "attributes": tuple(json.loads(attributes)),
-            "methods": {},
-        }
-        for key, qualified, path, line, attributes in rows
-    }
-    missing = sorted(controllers - set(classes))
-    for key, qualified, path, line in _in_batches(
-        store,
-        "SELECT key, qualified_name, path, start_line FROM nodes WHERE language = 'php' "
-        "AND kind = 'class' AND lower(qualified_name) IN ({marks})",
-        missing,
-    ):
-        classes[str(qualified).lower()] = {
-            "key": key,
-            "fqcn": qualified,
-            "path": path,
-            "line": line,
-            "attributes": (),
-            "methods": {},
-        }
-    for key, qualified, attributes in store.execute(
+    # WHY: атрибут Route бывает только у метода. Его владельца выбираем
+    # вместе с контроллерами YAML, даже если на самом классе нет атрибутов.
+    methods = store.execute(
         "SELECT key, qualified_name, attributes FROM nodes WHERE codebase = ? "
         "AND language = 'php' AND kind = 'method' "
-        "AND (name = '__invoke' OR attributes LIKE '%Route%' OR attributes LIKE '%route%')",
+        "AND (name = '__invoke' OR attributes LIKE '%Route%')",
         (base,),
+    ).fetchall()
+    owners = {
+        str(qualified).rpartition("::")[0].lower()
+        for _, qualified, attributes in methods
+        if attributes
+    } | controllers
+    classes = {
+        str(qualified).lower(): symfony.PhpClass(
+            key, qualified, path, line, tuple(json.loads(attributes))
+        )
+        for key, qualified, path, line, attributes in store.execute(
+            "SELECT key, qualified_name, path, start_line, attributes FROM nodes "
+            "WHERE codebase = ? AND language = 'php' AND kind IN ('class', 'enum') "
+            "AND attributes IS NOT NULL",
+            (base,),
+        )
+    }
+    for key, qualified, path, line, codebase in _in_batches(
+        store,
+        "SELECT key, qualified_name, path, start_line, codebase FROM nodes WHERE language = 'php' "
+        "AND kind = 'class' AND lower(qualified_name) IN ({marks})",
+        sorted(owners - classes.keys()),
     ):
+        if codebase == base:
+            classes[str(qualified).lower()] = symfony.PhpClass(
+                key, qualified, path, line, ()
+            )
+    for key, qualified, attributes in methods:
         owner, _, name = str(qualified).rpartition("::")
         found = classes.get(owner.lower())
         if found is not None:
-            found["methods"][name.lower()] = (
+            found.methods[name.lower()] = (
                 key,
                 name,
                 tuple(json.loads(attributes)) if attributes else (),
             )
-    for controller in controllers:
-        found = classes.get(controller)
-        if found is None:
-            continue
-        for key, qualified in store.execute(
-            "SELECT key, qualified_name FROM nodes WHERE kind = 'method' AND path = ? "
-            "AND qualified_name LIKE ?",
-            (found["path"], f"{found['fqcn']}::%"),
+    for key, qualified in _in_batches(
+        store,
+        "SELECT key, qualified_name FROM nodes WHERE kind = 'method' AND path IN ({marks})",
+        sorted({classes[name].path for name in controllers & classes.keys()}),
+    ):
+        owner, _, name = str(qualified).rpartition("::")
+        if (
+            owner.lower() in controllers
+            and (found := classes.get(owner.lower())) is not None
         ):
-            name = str(qualified).rpartition("::")[2]
-            found["methods"].setdefault(name.lower(), (key, name, ()))
-    result = [symfony.PhpClass(**values) for values in classes.values()]
-    return result, _constants(store, result)
+            found.methods.setdefault(name.lower(), (key, name, ()))
+    result = list(classes.values())
+    return result, _constants(store, result, base)
 
 
-def _constants(store: Store, classes: Iterable[symfony.PhpClass]) -> dict[str, object]:
+def _constants(
+    store: Store, classes: Iterable[symfony.PhpClass], base: str
+) -> dict[str, object]:
     names: set[str] = set()
     for php_class in classes:
         _const_names(php_class.attributes, names)
         for _, _, attributes in php_class.methods.values():
             _const_names(attributes, names)
     values: dict[str, object] = {}
-    for qualified, meta in _in_batches(
+    for qualified, meta, codebase in _in_batches(
         store,
-        "SELECT qualified_name, meta FROM nodes WHERE kind = 'constant' "
+        "SELECT qualified_name, meta, codebase FROM nodes WHERE kind = 'constant' "
         "AND lower(qualified_name) IN ({marks})",
         sorted(names),
     ):
+        if codebase != base:
+            continue
         value = json.loads(meta).get("value") if meta else None
         if value is not None:
             values[str(qualified).lower()] = value
@@ -363,7 +414,9 @@ def _owners(store: Store, keys: set[str]) -> dict[str, tuple[int, str, str]]:
     return found
 
 
-def _write_targets(store: Store, written: list[tuple[int, int, str, RouteSpec]]) -> int:
+def _write_targets(
+    store: Store, written: list[tuple[int, int, str, RouteSpec]]
+) -> None:
     """Рёбра от маршрутов к обработчикам и классам; цель ищется по ключу, затем по имени."""
     keys = {
         key for *_, spec in written for target in spec.targets for key in target.keys
@@ -377,15 +430,18 @@ def _write_targets(store: Store, written: list[tuple[int, int, str, RouteSpec]])
     by_key = _ids_by(store, "key", keys)
     by_name = _ids_by(store, "lower(qualified_name)", names)
     rows: list[tuple[Any, ...]] = []
-    for node, file_id, _, spec in written:
+    for node, file_id, base, spec in written:
         for target in spec.targets:
-            found = next((by_key[key] for key in target.keys if key in by_key), None)
+            found = next(
+                (by_key[base, key] for key in target.keys if (base, key) in by_key),
+                None,
+            )
             if found is None:
                 found = next(
                     (
-                        by_name[name.lower()]
+                        by_name[base, name.lower()]
                         for name in target.names
-                        if name.lower() in by_name
+                        if (base, name.lower()) in by_name
                     ),
                     None,
                 )
@@ -405,14 +461,13 @@ def _write_targets(store: Store, written: list[tuple[int, int, str, RouteSpec]])
                 )
             )
     store.insert_edge_rows(rows)
-    return len(rows)
 
 
-def _ids_by(store: Store, column: str, values: set[str]) -> dict[str, int]:
-    found: dict[str, int] = {}
-    template = f"SELECT {column}, id FROM nodes WHERE {column} IN ({{marks}}) AND kind != 'route'"  # noqa: S608  # колонка — литерал вызывающего
-    for value, node in _in_batches(store, template, sorted(values)):
-        found.setdefault(str(value), int(node))
+def _ids_by(store: Store, column: str, values: set[str]) -> dict[tuple[str, str], int]:
+    found: dict[tuple[str, str], int] = {}
+    template = f"SELECT {column}, id, codebase FROM nodes WHERE {column} IN ({{marks}}) AND kind != 'route'"  # noqa: S608  # колонка — литерал вызывающего
+    for value, node, base in _in_batches(store, template, sorted(values)):
+        found.setdefault((base, str(value)), int(node))
     return found
 
 

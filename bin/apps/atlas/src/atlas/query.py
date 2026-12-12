@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 from atlas.errors import AtlasError, ExitCode
 from atlas.frameworks import routes
+from atlas.scan import read_source
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
     from atlas.store.db import NodeRow, Store
@@ -29,6 +30,7 @@ _ROUTE_CARD_KEYS = (
     "path",
     "methods",
     "route_name",
+    "path_inferred",
     "apps",
     "controller",
     "host",
@@ -61,16 +63,22 @@ def find(store: Store, query: str) -> list[NodeRow]:
         return [node]
     path, _, lines = query.rpartition(":")
     line_text = lines.partition("-")[0]
-    if path and line_text.isdigit() and path in store.file_paths():
-        return [_innermost(store.nodes_in_file(path), int(line_text))]
-    if query in store.file_paths():
-        return [n for n in store.nodes_in_file(query) if n.kind == "file"]
+    if path and line_text.isdecimal() and (nodes := store.nodes_in_file(path)):
+        if len(line_text) > 18:
+            return []
+        return _innermost(nodes, int(line_text))
+    if files := [n for n in store.nodes_in_file(query) if n.kind == "file"]:
+        return files
 
     by_url = _routes_by_url(store, query)
     if by_url:
         return by_url
     qualified = query.lstrip("\\")
-    exact = store.nodes_by_lower_qualified_name(qualified)
+    exact = [
+        n
+        for n in store.nodes_by_lower_qualified_name(qualified)
+        if n.language == "php" or n.qualified_name == qualified
+    ]
     if exact:
         return exact
     tail = qualified
@@ -83,7 +91,11 @@ def find(store: Store, query: str) -> list[NodeRow]:
         return [
             n
             for n in candidates
-            if n.qualified_name.lower().endswith(suffix)
+            if (
+                n.qualified_name.lower().endswith(suffix)
+                if n.language == "php"
+                else n.qualified_name.endswith(qualified)
+            )
             and n.qualified_name[: len(n.qualified_name) - len(suffix)][-1:]
             in {"", "\\", "/", "."}
         ]
@@ -123,15 +135,12 @@ def _routes_by_url(store: Store, query: str) -> list[NodeRow]:
 
 
 def find_one(store: Store, query: str) -> NodeRow:
-    """Ровно один узел по запросу.
+    """Ровно один узел по запросу. Ошибки поиска возвращает require_one."""
+    return require_one(store, query, find(store, query))
 
-    Returns:
-        Единственный найденный узел.
 
-    Raises:
-        AtlasError: Узел не найден (код 3) или имя неоднозначно (код 4, с кандидатами).
-    """
-    found = find(store, query)
+def require_one(store: Store, query: str, found: list[NodeRow]) -> NodeRow:
+    """Выбрать единственный узел из уже найденных или сообщить о неоднозначности."""
     if not found:
         raise AtlasError(f"Symbol not found: {query}", ExitCode.NOT_FOUND)
     if len(found) > 1:
@@ -371,8 +380,8 @@ def unresolved(
     where = f"r.status IN ({placeholders})"
     params: list[Any] = list(statuses)
     if path:
-        where += " AND (f.path = ? OR f.path LIKE ?)"
-        params += [path, path.rstrip("/") + "/%"]
+        where += " AND (f.path = ? OR instr(f.path, ?) = 1)"
+        params += [path, path.rstrip("/") + "/"]
     base = "FROM refs r JOIN files f ON f.id = r.file_id"
     counts = store.execute(
         f"SELECT r.status, r.kind, count(*) {base} WHERE {where} GROUP BY 1, 2 ORDER BY 3 DESC",  # фрагменты из литералов
@@ -383,6 +392,7 @@ def unresolved(
         "ORDER BY f.path, r.line LIMIT ?",
         [*params, limit],
     ).fetchall()
+    candidates = candidate_groups(store, (row[5] for row in rows if row[5]))
     return {
         "counts": [{"status": s, "kind": k, "count": c} for s, k, c in counts],
         "refs": [
@@ -391,7 +401,7 @@ def unresolved(
                 "kind": k,
                 "name": n,
                 "status": s,
-                **({"candidates": candidate_files(store, c)} if c else {}),
+                **({"candidates": candidates[c]} if c else {}),
             }
             for p, ln, k, n, s, c in rows
         ],
@@ -663,19 +673,24 @@ def _is_test(path: str, scope: str, pattern: str | None) -> bool:
 def read_lines(root: Path, path: str, start: int, end: int) -> str:
     """Строки файла с номерами, как их показывает чтение файла; прямо с диска."""
     try:
-        lines = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = read_source(root, path).decode("utf-8", errors="replace").splitlines()
     except OSError as error:
         return f"<cannot read file: {error}>"
-    last = min(end, start + MAX_CODE_LINES - 1, len(lines))
+    end = min(end, len(lines))
+    last = min(end, start + MAX_CODE_LINES - 1)
     numbered = [f"{number}\t{lines[number - 1]}" for number in range(start, last + 1)]
     if end > last:
         numbered.append(f"... truncated: {end - last} more lines")
     return "\n".join(numbered)
 
 
-def _innermost(nodes: list[NodeRow], line: int) -> NodeRow:
+def _innermost(nodes: list[NodeRow], line: int) -> list[NodeRow]:
     containing = [n for n in nodes if n.start_line <= line <= n.end_line]
-    return min(containing, key=lambda n: (n.end_line - n.start_line, n.kind == "file"))
+    return (
+        [min(containing, key=lambda n: (n.end_line - n.start_line, n.kind == "file"))]
+        if containing
+        else []
+    )
 
 
 def _edges(store: Store, node_id: int, *, incoming: bool, limit: int) -> dict[str, Any]:
@@ -732,13 +747,32 @@ def _linked(node: NodeRow, proofs: list[Evidence]) -> dict[str, Any]:
 
 def candidate_files(store: Store, raw: str) -> list[str]:
     """Места кандидатов неоднозначной ссылки: их можно сразу передать в ``atlas node``."""
-    ids = [int(node_id) for node_id in _json_list(raw)]
-    nodes = store.nodes_by_ids(ids)
-    return [
-        location(node.path, node.start_line, node.end_line)
-        for node_id in ids
-        if (node := nodes.get(node_id)) is not None
-    ]
+    return candidate_groups(store, (raw,))[raw]
+
+
+def candidate_groups(store: Store, groups: Iterable[str]) -> dict[str, list[str]]:
+    """Места узлов по спискам кандидатов в порядке, который сохранил разрешатель."""
+    # WHY: сотни вызовов одного метода могут иметь один набор кандидатов.
+    # На весь ответ достаточно прочитать координаты каждого узла один раз.
+    parsed = {
+        raw: [int(node_id) for node_id in _json_list(raw)]
+        for raw in dict.fromkeys(groups)
+    }
+    ids = {node_id for group in parsed.values() for node_id in group}
+    if not ids:
+        return {raw: [] for raw in parsed}
+    places = {
+        node_id: location(path, start, end)
+        for node_id, path, start, end in store.execute(
+            "SELECT id, path, start_line, end_line FROM nodes "
+            "WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(ids)),),
+        )
+    }
+    return {
+        raw: [places[node_id] for node_id in group if node_id in places]
+        for raw, group in parsed.items()
+    }
 
 
 def _unresolved_from(store: Store, node_id: int) -> list[dict[str, Any]]:
@@ -747,13 +781,14 @@ def _unresolved_from(store: Store, node_id: int) -> list[dict[str, Any]]:
         "WHERE source = ? AND status IN ('unresolved', 'ambiguous') ORDER BY line LIMIT 30",
         (node_id,),
     ).fetchall()
+    candidates = candidate_groups(store, (row[4] for row in rows if row[4]))
     return [
         {
             "line": ln,
             "kind": k,
             "name": n,
             "status": s,
-            **({"candidates": candidate_files(store, c)} if c else {}),
+            **({"candidates": candidates[c]} if c else {}),
         }
         for ln, k, n, s, c in rows
     ]

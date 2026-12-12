@@ -44,6 +44,9 @@ class BaseResolver:
 
     def __init__(self, index: NodeIndex) -> None:
         self._index = index
+        self._name_results: dict[
+            tuple[str, str, str | None, NodeKind | None], Resolution
+        ] = {}
 
     def _by_unique_name(
         self, ref: RefRow, kind: NodeKind | None, language: Language | None
@@ -51,32 +54,39 @@ class BaseResolver:
         """Однозначное имя в кодовой базе ссылки; несколько — ``ambiguous``, ноль — внешнее."""
         codebase = self._codebase_of(ref.path)
         own = language or self._language_of(ref.path)
+        # WHY: даже при попадании в кэш нужно зарегистрировать зависимость
+        # текущего файла от имени. Сам отбор из одноимённых методов общий для снимка.
+        named = self._named(ref.name, codebase)
+        if not named:
+            return _EXTERNAL
+        key = codebase, ref.name, own, kind
+        if key in self._name_results:
+            return self._name_results[key]
         family = (
             {Language(own)}
             if own in {Language.PHP, Language.PYTHON, Language.GO}
-            else set(_TS_LANGUAGES)
+            else _TS_LANGUAGES
         )
         candidates = [
             n
-            for n in self._named(ref.name, codebase)
+            for n in named
             if n.language in family
-            and (
-                n.kind == kind
-                if kind is not None
-                else n.kind in _TS_TOP_KINDS | {"function"}
-            )
+            and (n.kind == kind if kind is not None else n.kind in _TS_TOP_KINDS)
         ]
         if len(candidates) == 1:
-            return Resolution(
+            result = Resolution(
                 RefStatus.RESOLVED,
                 candidates[0],
                 Provenance.HEURISTIC,
                 0.5,
                 "names.unique-in-codebase",
             )
-        if candidates:
-            return self._ambiguous(candidates)
-        return _EXTERNAL
+        elif candidates:
+            result = self._ambiguous(candidates)
+        else:
+            result = _EXTERNAL
+        self._name_results[key] = result
+        return result
 
     def _ambiguous(self, nodes: list[NodeRow]) -> Resolution:
         return Resolution(RefStatus.AMBIGUOUS, candidates=tuple(nodes[:MAX_CANDIDATES]))
@@ -92,6 +102,8 @@ class BaseResolver:
 
     def _file_node(self, path: str) -> NodeRow | None:
         nodes = self._file_nodes(path)
+        if nodes and nodes[0].kind == "file":
+            return nodes[0]
         return next((n for n in nodes if n.kind == "file"), None)
 
     def _codebase_of(self, path: str) -> str:
@@ -104,7 +116,4 @@ class BaseResolver:
 
     def _member(self, owner: NodeRow, member: str) -> NodeRow | None:
         qualified = f"{owner.qualified_name}.{member}"
-        found = [
-            n for n in self._file_nodes(owner.path) if n.qualified_name == qualified
-        ]
-        return found[0] if found else None
+        return self._index.member(owner.path, qualified)

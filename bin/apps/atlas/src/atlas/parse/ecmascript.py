@@ -34,7 +34,6 @@ from atlas.parse.common import (
     signature,
     text,
     unquote,
-    walk,
 )
 from atlas.parse.grammars import parser_for
 
@@ -60,49 +59,31 @@ _NESTED = frozenset(
         "method_definition",
     }
 )
+_TYPE_NAMES = frozenset({"type_identifier", "nested_type_identifier"})
+_EXPRESSIONS = frozenset(
+    {
+        "call_expression",
+        "new_expression",
+        "jsx_opening_element",
+        "jsx_self_closing_element",
+    }
+)
 _DIRECTIVES = frozenset(
     {"use client", "use server", "use cache", "use cache: private", "use cache: remote"}
-)
-_BUILTIN_TYPES = frozenset(
-    {
-        "Array",
-        "Promise",
-        "Record",
-        "Partial",
-        "Required",
-        "Readonly",
-        "Pick",
-        "Omit",
-        "Exclude",
-        "Extract",
-        "ReturnType",
-        "Parameters",
-        "Awaited",
-        "NonNullable",
-        "Map",
-        "Set",
-        "Date",
-        "Error",
-        "RegExp",
-        "Function",
-        "Object",
-        "String",
-        "Number",
-        "Boolean",
-        "Symbol",
-    }
 )
 MAX_LINE_LENGTH = 1000
 MINIFIED_AVG_LINE_LENGTH = 100
 
 
 def _is_minified(source: bytes) -> bool:
-    lines = source.split(b"\n")
-    if max(map(len, lines)) <= MAX_LINE_LENGTH:
+    if len(source) <= MAX_LINE_LENGTH:
         return False
     # WHY: средняя длина, а не одна строка: в обычном компоненте бывает один длинный
     # литерал, а в минифицированном файле и в файле данных (пути SVG) длинно всё.
-    return len(source) / len(lines) > MINIFIED_AVG_LINE_LENGTH
+    return (
+        len(source) > MINIFIED_AVG_LINE_LENGTH * (source.count(b"\n") + 1)
+        and max(map(len, source.split(b"\n"))) > MAX_LINE_LENGTH
+    )
 
 
 def extract(path: str, source: bytes, language: Language) -> FileExtract:
@@ -182,13 +163,13 @@ class _EcmaExtractor:
         self.star_exports: list[str] = []
         self.top_level: set[str] = set()
         self._ids: set[str] = set()
-        self._default_local: str | None = None
+        self._type_parameters: dict[str, set[str]] = {}
         self._pending_defaults: set[str] = set()
 
     # --- верхний уровень ----------------------------------------------------------------
 
     def run(self, root: TsNode) -> None:
-        statements = list(root.named_children)
+        statements = root.named_children
         for statement in statements:
             self._collect_bindings(statement)
         file_scope = _Scope(None, None)
@@ -332,7 +313,11 @@ class _EcmaExtractor:
                 self.exports["default"] = {"local": text(value)}
                 self._pending_defaults.add(text(value))
             else:
-                if value.type in _CLASS_DECLARATIONS or value.type in _FUNCTION_VALUES:
+                if (
+                    value.type in _CLASS_DECLARATIONS
+                    or value.type in _FUNCTION_VALUES
+                    or _wrapped_function(value) is not None
+                ):
                     names = self._named_value(
                         "default", value, statement, scope, exported=True, default=True
                     )
@@ -388,17 +373,27 @@ class _EcmaExtractor:
                         continue
                     name = text(name_node)
                     if value is None:
+                        self._type_refs(
+                            declarator.child_by_field_name("type"), self.file_id
+                        )
                         continue
                     names.extend(
                         self._named_value(
-                            name, value, statement, scope, exported=exported
+                            name,
+                            value,
+                            statement,
+                            scope,
+                            exported=exported,
+                            annotation=declarator.child_by_field_name("type"),
                         )
                     )
                 return names
             case (
                 "interface_declaration" | "type_alias_declaration" | "enum_declaration"
             ):
-                return self._type_declaration(target, statement, exported=exported)
+                return self._type_declaration(
+                    target, statement, exported=exported, default=default
+                )
             case _:
                 self._scan(target, self.file_id, scope)
                 return []
@@ -412,37 +407,31 @@ class _EcmaExtractor:
         *,
         exported: bool,
         default: bool = False,
+        annotation: TsNode | None = None,
     ) -> list[str]:
         """Константа верхнего уровня: функция, класс, обёрнутый компонент или значение."""
-        if value.type in _FUNCTION_VALUES:
-            self._function(
-                name, name, value, statement, None, exported=exported, default=default
-            )
-            return [name]
-        if value.type in _CLASS_DECLARATIONS:
-            self._class(name, value, statement, exported=exported, default=default)
-            return [name]
-        wrapped = _wrapped_function(value)
-        if wrapped is not None:
-            self._function(
+        function = value if value.type in _FUNCTION_VALUES else _wrapped_function(value)
+        if function is not None:
+            owner = self._function(
                 name,
                 name,
-                wrapped,
+                function,
                 statement,
                 None,
                 exported=exported,
                 default=default,
-                outer=value,
+                outer=value if function is not value else None,
             )
-            return [name]
-        if exported:
-            constant_id = self._unique_id(
-                node_id(NodeKind.CONSTANT, self.path, name), statement
+        elif value.type in _CLASS_DECLARATIONS:
+            owner = self._class(
+                name, value, statement, exported=exported, default=default
             )
+        elif exported:
+            owner = self._unique_id(node_id(NodeKind.CONSTANT, self.path, name), value)
             flags = FLAG_EXPORTED | (FLAG_DEFAULT_EXPORT if default else 0)
             self._add(
                 Node(
-                    id=constant_id,
+                    id=owner,
                     kind=NodeKind.CONSTANT,
                     name=name,
                     qualified_name=name,
@@ -457,11 +446,13 @@ class _EcmaExtractor:
                     meta={"alias": text(value)} if value.type == "identifier" else {},
                 )
             )
-            self._contains(self.file_id, constant_id, statement)
-            self._scan(value, constant_id, scope)
+            self._contains(self.file_id, owner, statement)
+            self._scan(value, owner, scope)
         else:
-            self._scan(value, self.file_id, scope)
-        return [name] if exported else []
+            owner = self.file_id
+            self._scan(value, owner, scope)
+        self._type_refs(annotation, owner)
+        return [name] if owner != self.file_id else []
 
     def _function(
         self,
@@ -517,6 +508,7 @@ class _EcmaExtractor:
             class_scope.class_name if class_scope else None,
             class_scope.parent if class_scope else None,
         )
+        self._generics(function, function_id, container)
         parameters = function.child_by_field_name(
             "parameters"
         ) or function.child_by_field_name("parameter")
@@ -525,24 +517,34 @@ class _EcmaExtractor:
         self._type_refs(function.child_by_field_name("return_type"), function_id)
         if outer is not None:
             for argument in outer.named_children:
+                if argument.type == "type_arguments":
+                    self._type_refs(argument, function_id)
                 if argument.type == "arguments":
                     for item in argument.named_children:
                         if item.id != function.id:
-                            self._scan(item, function_id, scope)
+                            self._scan(item, function_id, scope, skip=function)
         if body is not None:
-            self._collect_assignments(body, scope)
-            self._scan(body, function_id, scope)
+            self._scan(body, function_id, scope, collect=True)
         return function_id
 
     def _parameters(self, parameters: TsNode, owner: str, scope: _Scope) -> None:
         if parameters.type == "identifier":
+            scope.assign(text(parameters), None)
             return
         for parameter in parameters.named_children:
+            if parameter.type == "identifier":
+                scope.assign(text(parameter), None)
+                continue
             pattern = parameter.child_by_field_name("pattern")
             type_annotation = parameter.child_by_field_name("type")
             if pattern is not None and pattern.type == "identifier":
-                scope.assign(text(pattern), self._annotation_binding(type_annotation))
+                scope.assign(
+                    text(pattern), self._annotation_binding(type_annotation, owner)
+                )
             self._type_refs(type_annotation, owner)
+            value = parameter.child_by_field_name("value")
+            if value is not None:
+                self._scan(value, owner, scope)
 
     def _class(
         self,
@@ -552,7 +554,7 @@ class _EcmaExtractor:
         *,
         exported: bool,
         default: bool,
-    ) -> None:
+    ) -> str:
         body = declaration.child_by_field_name("body")
         extends: Binding | None = None
         implements: list[Binding] = []
@@ -561,36 +563,39 @@ class _EcmaExtractor:
         )
         if heritage is not None:
             for clause in heritage.named_children:
-                if clause.type == "extends_clause":
-                    value = clause.child_by_field_name("value")
-                    if value is not None and value.type == "identifier":
-                        extends = self.binding(text(value))
-                elif clause.type == "implements_clause":
+                if clause.type == "implements_clause":
                     implements.extend(
-                        self.binding(_type_name(child))
+                        self.binding(type_name)
                         for child in clause.named_children
-                        if _type_name(child)
+                        if (type_name := _type_name(child))
                     )
-        if heritage is None:
-            for child in declaration.named_children:
-                if (
-                    child.type == "identifier"
-                    and child.prev_sibling is not None
-                    and child.prev_sibling.type == "extends"
-                ):
-                    extends = self.binding(text(child))
+                    continue
+                # WHY: в JS выражение лежит прямо в class_heritage, в TS у него есть extends_clause.
+                value = (
+                    clause.child_by_field_name("value")
+                    if clause.type == "extends_clause"
+                    else clause
+                )
+                if value is not None and value.type in {
+                    "identifier",
+                    "member_expression",
+                }:
+                    extends = self.binding(text(value))
         class_id = self._unique_id(
             node_id(NodeKind.CLASS, self.path, name), declaration
         )
+        self._generics(declaration, class_id)
         props: dict[str, Binding] = {}
-        members = list(body.named_children) if body is not None else []
+        members = body.named_children if body is not None else []
         for member in members:
             if member.type in {"public_field_definition", "field_definition"}:
                 prop_name = text(
                     member.child_by_field_name("name")
                     or member.child_by_field_name("property")
                 )
-                binding = self._annotation_binding(member.child_by_field_name("type"))
+                binding = self._annotation_binding(
+                    member.child_by_field_name("type"), class_id
+                )
                 if prop_name and binding is not None:
                     props[prop_name] = binding
             elif (
@@ -607,7 +612,7 @@ class _EcmaExtractor:
                     )
                     pattern = parameter.child_by_field_name("pattern")
                     binding = self._annotation_binding(
-                        parameter.child_by_field_name("type")
+                        parameter.child_by_field_name("type"), class_id
                     )
                     if has_modifier and pattern is not None and binding is not None:
                         props[text(pattern)] = binding
@@ -636,7 +641,12 @@ class _EcmaExtractor:
                 signature=signature(declaration, body),
                 docblock=docblock(statement),
                 flags=flags,
-                attributes=_decorators(declaration),
+                attributes=(
+                    _decorators(statement)
+                    if statement.type == "export_statement"
+                    else ()
+                )
+                + _decorators(declaration),
                 meta=meta,
             )
         )
@@ -682,9 +692,10 @@ class _EcmaExtractor:
                         )
                     else:
                         self._scan(value, class_id, class_scope)
+        return class_id
 
     def _type_declaration(
-        self, declaration: TsNode, statement: TsNode, *, exported: bool
+        self, declaration: TsNode, statement: TsNode, *, exported: bool, default: bool
     ) -> list[str]:
         name = text(declaration.child_by_field_name("name"))
         if not name:
@@ -698,11 +709,11 @@ class _EcmaExtractor:
         meta: dict[str, Any] = {}
         if kind is NodeKind.INTERFACE:
             extends = [
-                self.binding(_type_name(child))
+                self.binding(type_name)
                 for clause in declaration.named_children
                 if clause.type == "extends_type_clause"
                 for child in clause.named_children
-                if _type_name(child)
+                if (type_name := _type_name(child))
             ]
             if extends:
                 meta["extends"] = extends
@@ -724,15 +735,34 @@ class _EcmaExtractor:
                     declaration, declaration.child_by_field_name("body")
                 ),
                 docblock=docblock(statement),
-                flags=FLAG_EXPORTED if exported else 0,
+                flags=(FLAG_EXPORTED if exported else 0)
+                | (FLAG_DEFAULT_EXPORT if default else 0),
                 meta=meta,
             )
         )
         self._contains(self.file_id, type_id, statement)
+        self._generics(declaration, type_id)
         body = declaration.child_by_field_name(
             "body"
         ) or declaration.child_by_field_name("value")
-        if body is not None and kind is not NodeKind.ENUM:
+        if body is not None and kind is NodeKind.INTERFACE:
+            scope = _Scope(name, None)
+            for member in body.named_children:
+                if member.type != "method_signature":
+                    self._type_refs(member, type_id)
+                    continue
+                method = text(member.child_by_field_name("name"))
+                if method:
+                    self._function(
+                        method,
+                        f"{name}.{method}",
+                        member,
+                        member,
+                        scope,
+                        exported=False,
+                        container=type_id,
+                    )
+        elif kind is NodeKind.TYPE:
             self._type_refs(body, type_id)
         return [name]
 
@@ -755,7 +785,27 @@ class _EcmaExtractor:
             return {"name": name, "local": True}
         return {"name": name}
 
-    def _annotation_binding(self, annotation: TsNode | None) -> Binding | None:
+    def _generics(
+        self, declaration: TsNode, owner: str, container: str | None = None
+    ) -> None:
+        """Параметры типа класса и метода скрывают одноимённые импорты."""
+        parameters = declaration.child_by_field_name("type_parameters")
+        inherited = self._type_parameters.get(container) if container else None
+        if parameters is None:
+            if inherited:
+                self._type_parameters[owner] = inherited
+            return
+        names = {
+            text(item.child_by_field_name("name")) for item in parameters.named_children
+        }
+        if inherited:
+            names.update(inherited)
+        self._type_parameters[owner] = names
+        self._type_refs(parameters, owner)
+
+    def _annotation_binding(
+        self, annotation: TsNode | None, owner: str
+    ) -> Binding | None:
         """Привязка типа из аннотации, если тип — одно именованное имя."""
         if annotation is None:
             return None
@@ -765,7 +815,7 @@ class _EcmaExtractor:
             else annotation
         )
         name = _type_name(inner)
-        if not name or name in _BUILTIN_TYPES:
+        if not name or name in self._type_parameters.get(owner, ()):
             return None
         binding = self.binding(name)
         return binding if ("from" in binding or "local" in binding) else None
@@ -774,11 +824,15 @@ class _EcmaExtractor:
         if node is None:
             return
         seen: set[str] = set()
-        for child in [node, *walk(node)]:
-            if child.type != "type_identifier":
+        stack = [node]
+        while stack:
+            child = stack.pop()
+            if child.type not in _TYPE_NAMES:
+                stack.extend(reversed(child.named_children))
                 continue
+            # WHY: в models.User вложенный User сам по себе может указывать на другой тип.
             name = text(child)
-            if name in seen or name in _BUILTIN_TYPES:
+            if name in seen or name in self._type_parameters.get(source, ()):
                 continue
             binding = self.binding(name)
             if "from" in binding or "local" in binding:
@@ -787,30 +841,51 @@ class _EcmaExtractor:
 
     # --- тела ---------------------------------------------------------------------------
 
-    def _collect_assignments(self, body: TsNode, scope: _Scope) -> None:
-        for node in walk(body, _NESTED):
-            if node.type != "variable_declarator":
-                continue
-            name_node = node.child_by_field_name("name")
-            if name_node is None or name_node.type != "identifier":
-                continue
-            value = node.child_by_field_name("value")
-            annotation = self._annotation_binding(node.child_by_field_name("type"))
-            if annotation is not None:
-                scope.assign(text(name_node), annotation)
-            elif value is not None and value.type == "new_expression":
-                constructor = value.child_by_field_name("constructor")
-                scope.assign(
-                    text(name_node),
-                    self.binding(text(constructor))
-                    if constructor is not None
-                    else None,
-                )
-            else:
-                scope.assign(text(name_node), None)
+    def _assignment(self, node: TsNode, scope: _Scope, source: str) -> None:
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            return
+        binding = self._annotation_binding(node.child_by_field_name("type"), source)
+        value = node.child_by_field_name("value")
+        if binding is None and value is not None and value.type == "new_expression":
+            constructor = value.child_by_field_name("constructor")
+            if constructor is not None:
+                binding = self.binding(text(constructor))
+        scope.assign(text(name), binding)
 
-    def _scan(self, root: TsNode, source: str, scope: _Scope) -> None:
-        for node in [root, *walk(root, _NESTED)]:
+    def _scan(
+        self,
+        root: TsNode,
+        source: str,
+        scope: _Scope,
+        *,
+        collect: bool = False,
+        skip: TsNode | None = None,
+    ) -> None:
+        # WHY: тип получателя зависит и от последующих объявлений. Откладываем
+        # только узлы со ссылками, чтобы не обходить тело функции второй раз.
+        pending: list[TsNode] = []
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if skip is not None and node.id == skip.id:
+                continue
+            kind = node.type
+            if (
+                kind in _NESTED
+                or kind in _TYPE_NAMES
+                or kind in {"type_annotation", "type_arguments"}
+            ):
+                pending.append(node)
+                continue
+            if kind in _EXPRESSIONS:
+                pending.append(node)
+            elif collect and kind == "variable_declarator":
+                self._assignment(node, scope, source)
+            if node.named_child_count:
+                stack.extend(reversed(node.named_children))
+
+        for node in pending:
             match node.type:
                 case "call_expression":
                     self._call(node, source, scope)
@@ -838,15 +913,20 @@ class _EcmaExtractor:
                     ):
                         binding = self.binding(name)
                         self._ref(source, name, EdgeKind.RENDERS, name_node, binding)
-                case (
-                    "type_annotation"
-                    | "as_expression"
-                    | "satisfies_expression"
-                    | "type_arguments"
-                ):
-                    self._type_refs(node, source)
-                case kind if kind in _NESTED and node is not root:
+                case "method_definition":
+                    # WHY: метод объекта не образует узел графа, но имеет свои параметры и this.
+                    local = _Scope(None, None)
+                    parameters = node.child_by_field_name("parameters")
+                    if parameters is not None:
+                        self._parameters(parameters, source, local)
+                    self._type_refs(node.child_by_field_name("return_type"), source)
+                    body = node.child_by_field_name("body")
+                    if body is not None:
+                        self._scan(body, source, local, collect=True)
+                case kind if kind in _NESTED:
                     self._declaration(node, scope, exported=False)
+                case _:
+                    self._type_refs(node, source)
 
     def _call(self, node: TsNode, source: str, scope: _Scope) -> None:
         function = node.child_by_field_name("function")
@@ -901,11 +981,12 @@ class _EcmaExtractor:
         elif receiver.type == "identifier":
             variable = text(receiver)
             imported = self.imports.get(variable)
-            if imported is not None and imported["name"] == "*":
+            if variable in scope.variables:
+                if (variable_binding := scope.variables[variable]) is not None:
+                    context = {"recv": "type", "type": variable_binding}
+            elif imported is not None and imported["name"] == "*":
                 context = {"recv": "module", "from": imported["from"]}
-            elif (variable_binding := scope.variables.get(variable)) is not None:
-                context = {"recv": "type", "type": variable_binding}
-            elif variable not in scope.variables:
+            else:
                 binding = self.binding(variable)
                 if "from" in binding or "local" in binding:
                     context = {"recv": "static", "type": binding}
@@ -951,11 +1032,12 @@ class _EcmaExtractor:
         self.nodes.append(node)
 
     def _unique_id(self, candidate: str, declaration: TsNode) -> str:
-        return (
-            candidate
-            if candidate not in self._ids
-            else f"{candidate}:{line(declaration)}"
-        )
+        if candidate not in self._ids:
+            return candidate
+        numbered = f"{candidate}:{line(declaration)}"
+        if numbered not in self._ids:
+            return numbered
+        return f"{numbered}:{col(declaration)}"
 
     def _contains(self, source: str, target: str, declaration: TsNode) -> None:
         self.edges.append(
@@ -1049,13 +1131,15 @@ def _request_path(node: TsNode) -> str | None:
         Путь или ``None``, если первый аргумент не путь от корня.
 
     """
-    if node.type == "new_expression":
+    while node.type == "new_expression":
         constructor = node.child_by_field_name("constructor")
         arguments = node.child_by_field_name("arguments")
         if text(constructor) != "URL" or arguments is None:
             return None
         values = arguments.named_children
-        return _request_path(values[0]) if values else None
+        if not values:
+            return None
+        node = values[0]
     if node.type == "string":
         raw = unquote(text(node))
     elif node.type == "template_string":
@@ -1089,6 +1173,8 @@ def _object_string(node: TsNode, key: str) -> str:
 def _directives(statements: Iterable[TsNode]) -> list[str]:
     found: list[str] = []
     for statement in statements:
+        if statement.type in {"comment", "hash_bang_line"}:
+            continue
         if statement.type != "expression_statement":
             break
         literal = statement.named_children[0] if statement.named_children else None

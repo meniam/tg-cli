@@ -5,8 +5,7 @@
 ``CHUNK_LINES`` строк, чтобы поиск попадал в нужное место длинного метода.
 """
 
-import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +19,7 @@ if TYPE_CHECKING:
     from atlas.bindings import Binding
 
 CHUNK_LINES = 120
+_MAX_REPEATED_CHARS = 4_000_000
 # Вид записи раздела Markdown; документ это или правило агента, говорит область файла.
 SECTION = "section"
 
@@ -43,7 +43,6 @@ _ANCHOR_KINDS = frozenset(
 )
 # Поля шапки, которые называют документ: карточка хоста начинается с ``host: stat``.
 _TITLE_KEYS = ("title", "name", "host")
-_LINK = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,11 +108,10 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
     Returns:
         Узел файла, ссылки заметки (``links``), записи поиска и поля шапки.
     """
-    text = source.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    found = markdown.scan(path, text)
+    lines = source.decode("utf-8-sig", errors="replace").splitlines()
+    found = markdown.scan_lines(path, lines)
     anchors = [_Anchor(1, SECTION, path, (), None)]
-    fields = frontmatter(text)
+    fields = frontmatter("\n".join(found.search_lines[: found.header_end]))
     for key in _TITLE_KEYS:
         if title := fields.get(key):
             anchors[0] = _Anchor(1, SECTION, title, (title,), None)
@@ -123,15 +121,15 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
             anchors.append(_Anchor(number, SECTION, heading, (heading,), None))
         else:
             anchors[0] = _Anchor(1, SECTION, heading, (heading,), None)
-    relations = tuple(sorted(set(_LINK.findall(text))))
     file_id = f"{NodeKind.FILE}:{path}:{path}"
     meta: dict[str, Any] = {}
     if found.aliases:
         meta["aliases"] = list(found.aliases)
     if found.tags:
         meta["tags"] = list(found.tags)
-    if found.headings:
-        meta["headings"] = sorted({markdown.heading_key(h) for _, h in found.headings})
+    headings = {markdown.heading_key(h) for _, h in found.headings}
+    if headings:
+        meta["headings"] = sorted(headings)
     if found.blocks:
         meta["blocks"] = list(found.blocks)
     node = Node(
@@ -145,11 +143,8 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
         end_line=max(len(lines), 1),
         meta=meta,
     )
-    chunks = tuple(
-        replace(chunk, node_key=None)
-        for chunk in _chunks(
-            path, lines, anchors, relations, search_lines=found.search_lines
-        )
+    chunks = _chunks(
+        path, lines, anchors, found.relations, search_lines=found.search_lines
     )
     if found.tags:
         # WHY: ``query --where tags~план``: значение скалярное, теги через пробел, как слова.
@@ -158,7 +153,7 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
         path,
         Language.MARKDOWN,
         (node,),
-        tuple(_refs(file_id, found)),
+        tuple(_refs(file_id, found, headings)),
         (),
         (),
         chunks,
@@ -166,9 +161,8 @@ def markdown_extract(path: str, source: bytes) -> FileExtract:
     )
 
 
-def _refs(source: str, found: markdown.Scan) -> Iterator[Ref]:
+def _refs(source: str, found: markdown.Scan, own: set[str]) -> Iterator[Ref]:
     """Ссылки заметки: вики-ссылки и пути; якорь в самой заметке — только если он битый."""
-    own = {markdown.heading_key(h) for _, h in found.headings}
     own_blocks = set(found.blocks)
     for link in found.links:
         if not link.target:
@@ -221,6 +215,13 @@ def _chunks(
     # а готовые поля нужны ранжированию. Связи общие для файла и считаются один раз.
     search_path = normalize(path)
     search_relations = normalize(" ".join(relations))
+    # WHY: в оглавлении с тысячами разделов повтор всех путей в каждом разделе
+    # превращает килобайты в гигабайты. Тогда весь список индексируется один раз,
+    # а адрес каждой ссылки остаётся в тексте своего раздела и в связях файла.
+    repeat_relations = (
+        len(search_relations) * (len(ordered) + total // CHUNK_LINES)
+        <= _MAX_REPEATED_CHARS
+    )
     result: list[Chunk] = []
     for index, anchor in enumerate(ordered):
         start = max(anchor.line, 1)
@@ -229,6 +230,19 @@ def _chunks(
         )
         if end < start:
             continue
+        # Заголовок хранится в каждой записи раздела. Аномально длинные названия
+        # оставляем целиком только в исходном тексте первой записи.
+        title, symbols = anchor.title, anchor.symbols
+        if (
+            search_lines is not None
+            and len(title) * (1 + (end - start) // CHUNK_LINES) > _MAX_REPEATED_CHARS
+        ):
+            title = title[:1024]
+            symbols = (title,)
+        search_title = normalize(title)
+        search_symbols = (
+            search_title if symbols == (title,) else normalize(" ".join(symbols))
+        )
         for chunk_start in range(start, end + 1, CHUNK_LINES):
             chunk_end = min(end, chunk_start + CHUNK_LINES - 1)
             content = "\n".join(lines[chunk_start - 1 : chunk_end])
@@ -241,10 +255,10 @@ def _chunks(
             search_text = " ".join(
                 field
                 for field in (
-                    normalize(anchor.title),
+                    search_title,
                     search_path,
-                    normalize(" ".join(anchor.symbols)),
-                    search_relations,
+                    search_symbols,
+                    search_relations if repeat_relations or not result else "",
                     search_content,
                 )
                 if field
@@ -254,8 +268,8 @@ def _chunks(
                     kind=anchor.kind,
                     start_line=chunk_start,
                     end_line=chunk_end,
-                    title=anchor.title,
-                    symbols=anchor.symbols,
+                    title=title,
+                    symbols=symbols,
                     content=content,
                     search_text=search_text,
                     search_content=search_content,

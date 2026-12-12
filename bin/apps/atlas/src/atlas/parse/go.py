@@ -9,6 +9,7 @@
 
 import re
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -95,6 +96,7 @@ _BUILTIN_FUNCTIONS = frozenset(
 )
 _PREDECLARED_VALUES = frozenset({"false", "iota", "nil", "true"})
 _BUILTIN = "builtin"
+_MAX_PARAMETER_SHAPE = 65_536
 _TYPE_NODES = frozenset({"type_identifier", "qualified_type"})
 _NAMED_TYPE_NODES = frozenset({"type_identifier", "qualified_type", "generic_type"})
 _VERSION_SUFFIX = re.compile(r"^v\d+$")
@@ -347,7 +349,8 @@ class _GoExtractor:
         names = field.children_by_field_name("name")
         if names:
             for name in names:
-                props[text(name)] = binding
+                if text(name) != "_":
+                    props[text(name)] = binding
             return
         if _is_builtin(binding):
             return
@@ -361,9 +364,16 @@ class _GoExtractor:
         names = field.children_by_field_name("name")
         if not names:
             # Встроенное поле уже стало ребром ``extends``; здесь только вложенные типы.
+            if type_node is not None:
+                self._type_refs(
+                    type_node.child_by_field_name("type_arguments"), owner_id, scope
+                )
             return
         for name_node in names:
             name = text(name_node)
+            if name == "_":
+                self._type_refs(type_node, owner_id, scope)
+                continue
             qualified = f"{owner}.{name}"
             field_id = self._unique_id(
                 node_id(NodeKind.PROPERTY, self.path, qualified), field
@@ -404,6 +414,12 @@ class _GoExtractor:
         if member.type == "type_elem":
             if self._embedded_interface(member, scope) is None:
                 self._type_refs(member, owner_id, scope)
+            else:
+                self._type_refs(
+                    member.named_children[0].child_by_field_name("type_arguments"),
+                    owner_id,
+                    scope,
+                )
             return
         if member.type != "method_elem":
             return
@@ -452,7 +468,13 @@ class _GoExtractor:
             values = spec.child_by_field_name("value")
             scope = _Scope()
             self._collect_assignments(spec, scope)
-            for name_node in spec.children_by_field_name("name"):
+            names = spec.children_by_field_name("name")
+            expressions = (
+                [child for child in values.named_children if child.type != "comment"]
+                if values is not None
+                else []
+            )
+            for index, name_node in enumerate(names):
                 name = text(name_node)
                 if not name or name == "_":
                     continue
@@ -477,7 +499,11 @@ class _GoExtractor:
                 self._contains(self.file_id, value_id, outer)
                 self._type_refs(type_node, value_id, scope)
                 if values is not None:
-                    self._scan(values, value_id, scope)
+                    # WHY: в ``var a, b = pair()`` вызов общий, а в ``a, b = f(), g()`` у каждого свой.
+                    value = (
+                        expressions[index] if len(expressions) == len(names) else values
+                    )
+                    self._scan(value, value_id, scope)
 
     # --- функции ------------------------------------------------------------------------
 
@@ -652,6 +678,14 @@ class _GoExtractor:
             case "type_assertion_expression":
                 type_node = value.child_by_field_name("type")
                 return self._named_type(type_node, scope) if type_node else None
+            case "type_conversion_expression":
+                # WHY: F[T](x) с одним аргументом разбирается как преобразование типа.
+                target = value.child_by_field_name("type")
+                if target is not None and target.type == "generic_type":
+                    binding = self._named_type(target, scope)
+                    if binding is not None:
+                        return {**binding, "ret": True}
+                return None
             case "call_expression":
                 return self._call_binding(value, scope)
             case _:
@@ -672,7 +706,11 @@ class _GoExtractor:
                     else None
                 )
                 return self._named_type(first, scope) if first is not None else None
-            if name in _BUILTIN_FUNCTIONS or scope.lookup(name)[0]:
+            if (
+                name in _BUILTIN_FUNCTIONS
+                or name in scope.type_params
+                or scope.lookup(name)[0]
+            ):
                 return None
             if name in _PREDECLARED_TYPES:
                 return {"name": name, "from": _BUILTIN, "imported": name}
@@ -699,7 +737,7 @@ class _GoExtractor:
     # --- тела функций -------------------------------------------------------------------
 
     def _collect_assignments(self, root: TsNode, scope: _Scope) -> None:
-        for node in [root, *walk(root)]:
+        for node in chain((root,), walk(root)):
             match node.type:
                 case "short_var_declaration" | "assignment_statement":
                     if (
@@ -762,7 +800,7 @@ class _GoExtractor:
             scope.assign(target, binding)
 
     def _scan(self, root: TsNode, source: str, scope: _Scope) -> None:
-        for node in [root, *walk(root)]:
+        for node in chain((root,), walk(root)):
             match node.type:
                 case "call_expression":
                     self._call(node, source, scope)
@@ -803,6 +841,7 @@ class _GoExtractor:
             name = text(node)
             if (
                 scope.lookup(name)[0]
+                or name in scope.type_params
                 or name == "_"
                 or name in _PREDECLARED_VALUES
                 or name in _BUILTIN_FUNCTIONS
@@ -821,20 +860,8 @@ class _GoExtractor:
 
     def _literal(self, node: TsNode, source: str, scope: _Scope) -> None:
         type_node = node.child_by_field_name("type")
-        if type_node is None:
-            return
-        if type_node.type in _NAMED_TYPE_NODES:
-            binding = self._named_type(type_node, scope)
-            if binding is not None and _not_builtin(binding):
-                self._ref(
-                    source,
-                    _binding_name(binding),
-                    EdgeKind.INSTANTIATES,
-                    type_node,
-                    binding,
-                )
-            return
-        self._type_refs(type_node, source, scope)
+        if type_node is not None:
+            self._literal_type(type_node, source, scope)
 
     def _conversion(self, node: TsNode, source: str, scope: _Scope) -> None:
         """``T(x)`` и ``F[int](x)``: вызов обобщённой функции разбирается как грамматика."""
@@ -855,6 +882,14 @@ class _GoExtractor:
         function = node.child_by_field_name("function")
         if function is None:
             return
+        self._type_refs(node.child_by_field_name("type_arguments"), source, scope)
+        if function.type == "index_expression":
+            # WHY: F[T]() и F[*T]() грамматика считает обращением по индексу.
+            argument = function.child_by_field_name("index")
+            if argument is not None and argument.type == "unary_expression":
+                argument = argument.child_by_field_name("operand")
+            if argument is not None:
+                self._value_ref(argument, source, scope)
         function = _generic_head(function)
         arguments = node.child_by_field_name("arguments")
         first = (
@@ -876,13 +911,14 @@ class _GoExtractor:
             self._selector_call(function, source, scope)
 
     def _literal_type(self, node: TsNode, source: str, scope: _Scope) -> None:
-        """Аргумент ``new``: именованный тип создаётся, остальное только упомянуто."""
+        """Тип литерала и аргумент ``new``: именованный тип создаётся, остальное упомянуто."""
         if node.type in _NAMED_TYPE_NODES:
             binding = self._named_type(node, scope)
             if binding is not None and _not_builtin(binding):
                 self._ref(
                     source, _binding_name(binding), EdgeKind.INSTANTIATES, node, binding
                 )
+            self._type_refs(node.child_by_field_name("type_arguments"), source, scope)
             return
         self._type_refs(node, source, scope)
 
@@ -895,7 +931,11 @@ class _GoExtractor:
                 binding: Binding = {"name": name, "from": path, "imported": member}
                 self._ref(source, member, EdgeKind.CALLS, at, binding)
             return
-        if scope.lookup(name)[0] or name in _BUILTIN_FUNCTIONS:
+        if (
+            scope.lookup(name)[0]
+            or name in scope.type_params
+            or name in _BUILTIN_FUNCTIONS
+        ):
             return
         if name in _PREDECLARED_TYPES:
             return
@@ -932,11 +972,11 @@ class _GoExtractor:
         self.nodes.append(node)
 
     def _unique_id(self, candidate: str, declaration: TsNode) -> str:
-        return (
-            candidate
-            if candidate not in self._ids
-            else f"{candidate}:{line(declaration)}"
-        )
+        if candidate not in self._ids:
+            return candidate
+        # WHY: на одной строке допустимы несколько init(), разделённых точкой с запятой.
+        key = f"{candidate}:{line(declaration)}"
+        return key if key not in self._ids else f"{key}:{len(self.nodes)}"
 
     def _contains(self, source: str, target: str, declaration: TsNode) -> None:
         self.edges.append(
@@ -981,7 +1021,9 @@ def _import_path(spec: TsNode) -> str:
 
 def _type_specs(declaration: TsNode) -> list[TsNode]:
     return [
-        node for node in walk(declaration) if node.type in {"type_spec", "type_alias"}
+        node
+        for node in declaration.named_children
+        if node.type in {"type_spec", "type_alias"}
     ]
 
 
@@ -1089,6 +1131,7 @@ def _shape_key(parameters: TsNode | None, result: TsNode | None) -> str:
 def _parameter_types(parameters: TsNode | None) -> list[str]:
     """Тип каждого параметра, по одному на имя: ``a, b int`` даёт два ``int``."""
     found: list[str] = []
+    size = 0
     if parameters is None:
         return found
     for child in parameters.named_children:
@@ -1100,7 +1143,13 @@ def _parameter_types(parameters: TsNode | None) -> list[str]:
         key = _type_key(child.child_by_field_name("type"))
         if child.type == "variadic_parameter_declaration":
             key = f"...{key}"
-        found.extend([key] * max(1, len(child.children_by_field_name("name"))))
+        count = max(1, len(child.children_by_field_name("name")))
+        # WHY: во вложенных func(a, b T) каждый уровень удваивает строку типа.
+        # Проверяем размер до размножения, иначе даже короткий файл исчерпает память.
+        size += count * (len(key) + 1)
+        if size > _MAX_PARAMETER_SHAPE:
+            raise ValueError("Go parameter shape exceeds size limit")
+        found.extend([key] * count)
     return found
 
 

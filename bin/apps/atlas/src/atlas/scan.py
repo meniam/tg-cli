@@ -12,9 +12,9 @@ import glob
 import os
 import re
 import shutil
+import stat as stat_mode
 import subprocess
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,64 @@ if TYPE_CHECKING:
     from atlas.config import Config
 
 MAX_FILE_SIZE = 1_000_000
+
+
+def is_project_path(root: Path, path: Path) -> bool:
+    """Путь внутри выбранного корня без переходов через симлинки."""
+    if not path.is_relative_to(root):
+        return False
+    while path != root:
+        if path.name == ".." or path.is_symlink():
+            return False
+        path = path.parent
+    return True
+
+
+def read_source(root: Path, path: str) -> bytes:
+    """Перепроверить путь при чтении, в том числе при ответе по старому индексу."""
+    relative = Path(path)
+    if relative.anchor or ".." in relative.parts or not relative.name:
+        raise OSError(f"Invalid project file: {path}")
+    if os.open in os.supports_dir_fd:
+        fd = _open_relative(root, relative)
+    else:
+        target = root / relative
+        if not is_project_path(root, target) or not target.is_file():
+            raise OSError(f"Not a regular project file: {path}")
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat_mode.S_ISREG(info.st_mode):
+            raise OSError(f"Not a regular project file: {path}")
+        if info.st_size > MAX_FILE_SIZE:
+            raise OSError(f"File too large: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(info.st_size + 1)
+    finally:
+        os.close(fd)
+    if len(data) != info.st_size:
+        raise OSError(f"File changed while reading: {path}")
+    return data
+
+
+def _open_relative(root: Path, relative: Path) -> int:
+    # WHY: между обходом и чтением каталог могут заменить симлинком.
+    # Открытый дескриптор закрепляет родителя до открытия дочернего пути.
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if hasattr(os, "O_NOFOLLOW_ANY"):
+            return os.open(
+                relative, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW_ANY, dir_fd=parent
+            )
+        for part in relative.parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(relative.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
 
 _EXCLUDED_SEGMENTS = frozenset(
     {
@@ -65,6 +123,7 @@ _EXTENSIONS: dict[str, Language] = {
     ".j2": Language.ANSIBLE,
     ".md": Language.MARKDOWN,
 }
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _ROLE_ASSET = re.compile(r"(?:^|/)roles/[^/]+/(?:templates|files)/")
 _CODEBASE_MARKERS = ("composer.json", "package.json", "pyproject.toml", "go.mod")
 _TEST_FILE = re.compile(
@@ -121,8 +180,10 @@ class Classifier:
         self._scopes = {
             name: PathMatcher(patterns) for name, patterns in config.scopes.items()
         }
-        self._root = str(config.root) + os.sep
         self._root_path = config.root
+        self._prefix = str(config.root) + os.sep
+        self._codebases: dict[str, str] = {"": ".", ".": "."}
+        self._directories: dict[str, int | None] = {}
         self.pathspecs = [
             *config.code,
             *config.docs,
@@ -156,37 +217,64 @@ class Classifier:
                 return None
         elif scope is None and not self._code.matches(path):
             return None
+        directory = path.rpartition("/")[0]
+        if (
+            _SURROGATE.search(path)
+            or path.startswith("/")
+            or (os.name == "nt" and ("\\" in path or ":" in path))
+        ):
+            return None
+        if directory and self.dir_mtime(directory) is None:
+            return None
         try:
-            stat = (self._root_path / path).stat()
+            stat = (self._root_path / path).lstat()
         except FileNotFoundError, NotADirectoryError:
             return None
-        if stat.st_size > MAX_FILE_SIZE:
+        if not stat_mode.S_ISREG(stat.st_mode) or stat.st_size > MAX_FILE_SIZE:
             return None
         return ScannedFile(
             path=path,
             language=language,
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
-            codebase=self._codebase_of(path.rpartition("/")[0]),
+            codebase=self._codebase_of(directory),
             scope=scope or _default_scope(path, language),
         )
 
-    @cache  # noqa: B019  # классификатор живёт одну синхронизацию
     def _codebase_of(self, directory: str) -> str:
-        current = directory
-        while current not in {".", ""}:
-            base = self._root_path / current
-            if any((base / marker).is_file() for marker in _CODEBASE_MARKERS):
-                return current
-            current = current.rpartition("/")[0]
-        return "."
+        if directory not in self._codebases:
+            base = self._root_path / directory
+            marked = any(
+                (base / marker).is_file(follow_symlinks=False)
+                for marker in _CODEBASE_MARKERS
+            )
+            self._codebases[directory] = (
+                directory if marked else self._codebase_of(directory.rpartition("/")[0])
+            )
+        return self._codebases[directory]
 
     def dir_mtime(self, directory: str) -> int | None:
         """Mtime каталога в наносекундах или ``None``, если его нет."""
+        if directory in self._directories:
+            return self._directories[directory]
+        if directory:
+            parent, _, name = directory.rpartition("/")
+            if (
+                name == ".."
+                or directory.startswith("/")
+                or (os.name == "nt" and ("\\" in directory or ":" in directory))
+                or (parent and self.dir_mtime(parent) is None)
+            ):
+                return None
         try:
-            return (self._root_path / directory).stat().st_mtime_ns
+            # WHY: на каждом запросе проверяем тысячи каталогов. Один lstat даёт
+            # и тип, и время каталога, а его родителей проверяем один раз за обход.
+            info = os.lstat(self._prefix + directory)
+            mtime = info.st_mtime_ns if stat_mode.S_ISDIR(info.st_mode) else None
         except FileNotFoundError, NotADirectoryError:
-            return None
+            mtime = None
+        self._directories[directory] = mtime
+        return mtime
 
 
 def scan(config: Config, classifier: Classifier | None = None) -> list[ScannedFile]:
@@ -230,8 +318,16 @@ def git_state(root: Path) -> GitState | None:
     head, worktree, staged = _git_parallel(
         root,
         ("rev-parse", "HEAD"),
-        ("diff-files", "--name-only", "-z", "--relative"),
-        ("diff-index", "--cached", "--name-only", "-z", "--relative", "HEAD"),
+        ("diff-files", "--no-renames", "--name-only", "-z", "--relative"),
+        (
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--relative",
+            "HEAD",
+        ),
     )
     if head is None or worktree is None or staged is None:
         return None
@@ -245,6 +341,8 @@ def git_changed_between(root: Path, old: str, new: str) -> set[str] | None:
     """Файлы, изменённые коммитами между ``old`` и ``new``; ``None``, если ``old`` пропал."""
     if old == new:
         return set()
+    if not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", rev) for rev in (old, new)):
+        return None
     return _git_paths_z(
         root, "diff", "--name-only", "-z", "--relative", "--no-renames", old, new
     )
@@ -296,11 +394,17 @@ def _git_paths_z(root: Path, *args: str) -> set[str] | None:
 
 
 def _split_z(output: bytes) -> set[str]:
-    return {item.decode() for item in output.split(b"\0") if item}
+    # SQLite не хранит имена с некорректными байтами UTF-8. Подмена байтов
+    # символом замены могла бы указать на другой файл.
+    return {
+        name
+        for name in output.decode(errors="surrogateescape").split("\0")
+        if name and not _SURROGATE.search(name)
+    }
 
 
 def _pathspec(spec: str) -> str:
-    return f":(glob){spec}" if glob.has_magic(spec) else spec
+    return f":(glob){spec}" if glob.has_magic(spec) else f":(literal){spec}"
 
 
 def _candidate_paths(root: Path, pathspecs: list[str]) -> Iterator[str]:
@@ -318,15 +422,17 @@ def _candidate_paths(root: Path, pathspecs: list[str]) -> Iterator[str]:
         *(_pathspec(spec) for spec in pathspecs),
     )
     if listed is not None:
-        yield from sorted(listed)
+        yield from listed
         return
     yield from _walk_paths(root)
 
 
 def _walk_paths(root: Path) -> Iterator[str]:
-    for directory, dirnames, filenames in os.walk(root, followlinks=True):
+    for directory, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
-            name for name in dirnames if name not in _EXCLUDED_SEGMENTS
+            name
+            for name in dirnames
+            if name not in _EXCLUDED_SEGMENTS and not _SURROGATE.search(name)
         )
         relative = Path(directory).relative_to(root).as_posix()
         prefix = "" if relative == "." else relative + "/"

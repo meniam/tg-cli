@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from atlas.resolve.index import NodeIndex
 
 _TOP_KINDS = frozenset({"function", "class", "interface", "type", "constant"})
+_MEMBER_KINDS = frozenset({"method", "property"})
 _TYPE_KINDS = frozenset({"class", "interface", "type"})
 _MAX_ALIAS_DEPTH = 8
 
@@ -54,10 +55,8 @@ class GoResolver(BaseResolver):
             if found is None:
                 return self._by_unique_name(ref, NodeKind.METHOD, Language.GO)
             prop_binding, declared_in = found
-            return self._method(
-                prop_binding, declared_in, ref.name, "go.receiver.property"
-            )
-        return self._method(type_binding, ref.path, ref.name, f"go.receiver.{receiver}")
+            return self._method(prop_binding, declared_in, ref, "go.receiver.property")
+        return self._method(type_binding, ref.path, ref, f"go.receiver.{receiver}")
 
     def _import(self, module: str) -> Resolution:
         directory = self._modules.resolve(module)
@@ -99,7 +98,7 @@ class GoResolver(BaseResolver):
         via: str,
     ) -> Resolution:
         """Найденное объявление: при вариантах сборки ``ambiguous``, вызов типа это ссылка."""
-        variants = self._variants(node)
+        variants = self._variants(node, ref.path)
         if variants:
             return self._ambiguous([node, *variants])
         # ``ID(s)`` выглядит как вызов, а по смыслу это преобразование к типу.
@@ -169,25 +168,46 @@ class GoResolver(BaseResolver):
         if binding.get("local"):
             name = str(binding.get("name", ""))
             return self._top_level(
-                posixpath.dirname(path), name, self._package_of(path)
+                posixpath.dirname(path), name, path
             ) or self._dot_imported(name, path)
         return None
 
     def _top_level(
-        self, directory: str, name: str, package: str | None
+        self, directory: str, name: str, source: str | None
     ) -> NodeRow | None:
         """Объявление пакета: из тестового файла свой пакет, из чужого каталога не тесты."""
-        for path in self._modules.files_in(directory):
-            nodes = self._file_nodes(path)
-            if package is None:
-                if path.endswith("_test.go"):
-                    continue
-            elif _package_name(nodes) != package:
-                continue
-            for node in nodes:
-                if node.qualified_name == name and node.kind in _TOP_KINDS:
-                    return node
-        return None
+        package = self._package_of(source) if source is not None else None
+        candidates = self._candidates(directory, name, package, _TOP_KINDS, source)
+        return candidates[0] if candidates else None
+
+    def _candidates(
+        self,
+        directory: str,
+        qualified: str,
+        package: str | None,
+        kinds: frozenset[str],
+        source: str | None,
+    ) -> list[NodeRow]:
+        # WHY: индекс запоминает и отсутствующее имя. При добавлении символа в соседний
+        # файл ссылка обновится без обхода всех файлов пакета на каждый вызов.
+        tests = (
+            source is not None
+            and source.endswith("_test.go")
+            and posixpath.dirname(source) == directory
+        )
+        return sorted(
+            (
+                node
+                for node in self._lower_qn(qualified)
+                if node.language == Language.GO
+                and node.qualified_name == qualified
+                and node.kind in kinds
+                and posixpath.dirname(node.path) == directory
+                and (tests or not node.path.endswith("_test.go"))
+                and (package is None or self._package_of(node.path) == package)
+            ),
+            key=lambda node: node.path,
+        )
 
     def _dot_imported(self, name: str, path: str) -> NodeRow | None:
         """Имя из ``import . "pkg"``: виден без квалификатора."""
@@ -215,37 +235,24 @@ class GoResolver(BaseResolver):
     def _package_of(self, path: str) -> str | None:
         return _package_name(self._file_nodes(path))
 
-    def _variants(self, node: NodeRow) -> list[NodeRow]:
-        """Те же объявления в других файлах пакета.
-
-        Компилятор не допускает двух объявлений одного имени в пакете, поэтому такие
-        файлы различаются тегами сборки или суффиксом платформы (``open_linux.go`` и
-        ``open_windows.go``). Какой из них попадёт в сборку, граф не знает.
-
-        Returns:
-            Остальные объявления с тем же именем; пусто, если оно одно.
-        """
-        if node.kind not in _TOP_KINDS | {"method", "property"}:
-            return []
-        package = self._package_of(node.path)
-        found: list[NodeRow] = []
-        for path in self._modules.files_in(posixpath.dirname(node.path)):
-            if path == node.path:
-                continue
-            nodes = self._file_nodes(path)
-            if _package_name(nodes) != package:
-                continue
-            found.extend(
-                n
-                for n in nodes
-                if n.qualified_name == node.qualified_name and n.kind == node.kind
+    def _variants(self, node: NodeRow, source: str) -> list[NodeRow]:
+        """Объявления того же имени в других вариантах сборки пакета."""
+        return [
+            other
+            for other in self._candidates(
+                posixpath.dirname(node.path),
+                node.qualified_name,
+                self._package_of(node.path),
+                _TOP_KINDS,
+                source,
             )
-        return found
+            if other.path != node.path
+        ]
 
     # --- методы и поля ------------------------------------------------------------------
 
     def _method(
-        self, type_binding: Binding, path: str, method: str, via: str
+        self, type_binding: Binding, path: str, ref: RefRow, via: str
     ) -> Resolution:
         """Найти метод на типе и встроенных типах; неполная иерархия остаётся открытой."""
         owner = self._node(type_binding, path, 0)
@@ -253,16 +260,32 @@ class GoResolver(BaseResolver):
             return (
                 _EXTERNAL if self._is_external(type_binding, path, 0) else _UNRESOLVED
             )
-        chain, open_ends = self._hierarchy(owner)
-        for node in chain:
+        levels, open_ends = self._hierarchy(owner)
+        for level in levels:
             # Поле функционального типа вызывается так же, как метод: ``s.clock()``.
-            member = self._member(node, method)
-            if member is not None:
-                variants = self._variants(member)
-                if variants:
-                    return self._ambiguous([member, *variants])
+            members: list[NodeRow] = []
+            for node in level:
+                directory = posixpath.dirname(node.path)
+                package = self._package_of(node.path)
+                if not ref.name[:1].isupper() and (
+                    directory != posixpath.dirname(ref.path)
+                    or package != self._package_of(ref.path)
+                ):
+                    continue
+                members.extend(
+                    self._candidates(
+                        directory,
+                        f"{node.qualified_name}.{ref.name}",
+                        package,
+                        _MEMBER_KINDS,
+                        ref.path,
+                    )
+                )
+            if len(members) > 1:
+                return self._ambiguous(members)
+            if members:
                 return Resolution(
-                    RefStatus.RESOLVED, member, Provenance.RESOLVED, 0.85, via
+                    RefStatus.RESOLVED, members[0], Provenance.RESOLVED, 0.85, via
                 )
         if open_ends == "external":
             return _EXTERNAL
@@ -270,13 +293,18 @@ class GoResolver(BaseResolver):
 
     def _property(self, owner: NodeRow, name: str) -> tuple[Binding, str] | None:
         """Тип поля ``name`` и файл, где он записан, с учётом встроенных типов."""
-        for node in self._hierarchy(owner)[0]:
-            binding = read_binding(node.meta.get("props", {}).get(name))
-            if binding is not None:
-                return binding, node.path
+        for level in self._hierarchy(owner)[0]:
+            found = [
+                (binding, node.path)
+                for node in level
+                if (binding := read_binding(node.meta.get("props", {}).get(name)))
+                is not None
+            ]
+            if found:
+                return found[0] if len(found) == 1 else None
         return None
 
-    def _hierarchy(self, owner: NodeRow) -> tuple[list[NodeRow], str]:
+    def _hierarchy(self, owner: NodeRow) -> tuple[list[list[NodeRow]], str]:
         """Тип и встроенные в него типы по глубине вложения.
 
         Returns:
@@ -284,17 +312,18 @@ class GoResolver(BaseResolver):
             типов вне проекта и метод мог прийти оттуда; ``unknown``, если встроенный тип не
             найден; пусто, если иерархия полна.
         """
-        chain: list[NodeRow] = []
+        levels: list[list[NodeRow]] = []
         seen: set[int] = set()
         level = [owner]
         open_ends = ""
-        while level and len(chain) < _MAX_HIERARCHY:
+        while level and len(seen) < _MAX_HIERARCHY:
+            current: list[NodeRow] = []
             following: list[NodeRow] = []
             for node in level:
                 if node.id in seen:
                     continue
                 seen.add(node.id)
-                chain.append(node)
+                current.append(node)
                 for raw in node.meta.get("extends", []):
                     binding = read_binding(raw)
                     parent = (
@@ -309,24 +338,10 @@ class GoResolver(BaseResolver):
                         open_ends = open_ends if open_ends == "external" else kind
                     else:
                         open_ends = open_ends or "unknown"
+            if current:
+                levels.append(current)
             level = following
-        return chain, open_ends
-
-    def _member(self, owner: NodeRow, member: str) -> NodeRow | None:
-        """Метод или поле типа: объявлено в любом файле пакета типа."""
-        qualified = f"{owner.qualified_name}.{member}"
-        package = self._package_of(owner.path)
-        for path in self._modules.files_in(posixpath.dirname(owner.path)):
-            nodes = self._file_nodes(path)
-            if _package_name(nodes) != package:
-                continue
-            for node in nodes:
-                if node.qualified_name == qualified and node.kind in {
-                    "method",
-                    "property",
-                }:
-                    return node
-        return None
+        return levels, open_ends
 
 
 def _package_name(nodes: list[NodeRow]) -> str | None:

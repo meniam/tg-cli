@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from atlas.frameworks.routes import RouteSpec, Target
 from atlas.model import EdgeKind
+from atlas.scan import read_source
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -42,18 +43,32 @@ class SourceFile:
 def detect(codebase_dir: Path) -> bool:
     """Есть ли Next.js в кодовой базе: пакет ``next`` в ``package.json``."""
     try:
-        data = json.loads((codebase_dir / "package.json").read_text(encoding="utf-8"))
-    except OSError, ValueError:
+        data = json.loads(read_source(codebase_dir, "package.json"))
+    except OSError, ValueError, RecursionError:
         return False
     if not isinstance(data, dict):
         return False
-    dependencies = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-    return "next" in dependencies
+    return any(
+        isinstance(section, dict) and "next" in section
+        for section in (data.get("dependencies"), data.get("devDependencies"))
+    )
 
 
 def input_files(codebase_dir: Path) -> list[Path]:
     """Файлы, изменение которых меняет маршруты."""
     return [codebase_dir / "package.json"]
+
+
+def is_route_source(codebase: str, path: str) -> bool:
+    """Может ли создание или удаление файла изменить маршруты Next.js."""
+    relative = path.removeprefix(f"{codebase}/")
+    stem, suffix = posixpath.splitext(relative)
+    if suffix not in _PAGE_EXTENSIONS:
+        return False
+    return any(relative.startswith(f"{root}/") for root in _PAGES_ROOTS) or (
+        posixpath.basename(stem) in {"route", "page"}
+        and any(relative.startswith(f"{root}/") for root in _APP_ROOTS)
+    )
 
 
 def routes(codebase: str, files: Iterable[SourceFile]) -> list[RouteSpec]:

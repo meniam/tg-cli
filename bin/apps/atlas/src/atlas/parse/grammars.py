@@ -3,11 +3,11 @@
 from functools import cache
 
 import tree_sitter
-import tree_sitter_go
-import tree_sitter_javascript
-import tree_sitter_php
-import tree_sitter_python
-import tree_sitter_typescript
+lazy import tree_sitter_go
+lazy import tree_sitter_javascript
+lazy import tree_sitter_php
+lazy import tree_sitter_python
+lazy import tree_sitter_typescript
 
 from atlas.model import Language
 

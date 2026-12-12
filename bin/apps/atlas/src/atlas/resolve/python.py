@@ -136,7 +136,10 @@ class PythonResolver(BaseResolver):
         self, module: str, members: list[str], path: str, seen: set[tuple[str, str]]
     ) -> NodeRow | None:
         """Самый длинный префикс ``module.members``, который оказался модулем, и члены дальше."""
-        for split in range(len(members), -1, -1):
+        # WHY: перебор всех префиксов длинной цепочки атрибутов квадратичен.
+        # Префикс длиннее любого пути в проекте заведомо не модуль.
+        depth = min(len(members), self._python_modules.max_depth)
+        for split in range(depth, -1, -1):
             head = members[:split]
             name = (
                 module
@@ -194,12 +197,8 @@ class PythonResolver(BaseResolver):
         return None
 
     def _py_top_level(self, path: str, name: str) -> NodeRow | None:
-        found = [
-            n
-            for n in self._file_nodes(path)
-            if n.qualified_name == name and n.kind in _PY_TOP_KINDS
-        ]
-        return found[0] if found else None
+        node = self._index.member(path, name)
+        return node if node is not None and node.kind in _PY_TOP_KINDS else None
 
     def _py_attribute(self, context: Binding, ref: RefRow) -> Resolution:
         """Атрибут объекта известного класса: метод-свойство, поле или константа.
@@ -244,7 +243,7 @@ class PythonResolver(BaseResolver):
             return Resolution(
                 RefStatus.RESOLVED, direct, Provenance.RESOLVED, 0.85, via
             )
-        order = self._mro(owner, set())
+        order = self._mro(owner, set(), {})
         if order is None:
             return missing
         for parent in order[1:]:
@@ -255,10 +254,20 @@ class PythonResolver(BaseResolver):
                 )
         return missing
 
-    def _mro(self, owner: NodeRow, active: set[int]) -> list[NodeRow] | None:
+    def _mro(
+        self,
+        owner: NodeRow,
+        active: set[int],
+        memo: dict[tuple[int, int], list[NodeRow]],
+    ) -> list[NodeRow] | None:
         """Линеаризовать известную иерархию; цикл или неизвестный предок дают None."""
         if owner.id in active or len(active) >= _MAX_HIERARCHY:
             return None
+        # WHY: в ромбе наследования пути к одному предку множатся. Кэш живёт только
+        # внутри одной ссылки, чтобы другие файлы не потеряли зависимости от предков.
+        key = (owner.id, len(active))
+        if key in memo:
+            return memo[key]
         active = active | {owner.id}
         parents: list[NodeRow] = []
         sequences: list[list[NodeRow]] = []
@@ -270,11 +279,11 @@ class PythonResolver(BaseResolver):
             if parent is None:
                 return None
             parents.append(parent)
-            order = self._mro(parent, active)
+            order = self._mro(parent, active, memo)
             if order is None:
                 return None
-            sequences.append(order)
-        sequences.append(parents.copy())
+            sequences.append(order.copy())
+        sequences.append(parents)
         result = [owner]
         # WHY: обход в ширину не сохраняет порядок Python. C3 выбирает голову,
         # которая не встречается в хвосте ни одной оставшейся последовательности.
@@ -295,4 +304,5 @@ class PythonResolver(BaseResolver):
             for sequence in sequences:
                 if sequence[0].id == candidate.id:
                     sequence.pop(0)
+        memo[key] = result
         return result

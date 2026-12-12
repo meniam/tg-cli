@@ -2,13 +2,14 @@
 
 Вызов через интерфейс статически ведёт только на объявление. Если в проекте ровно
 один класс реализует интерфейс и определяет метод, добавляется догадка ``calls`` на
-реализацию: она помечена ``heuristic`` и пересчитывается на каждой синхронизации целиком.
+реализацию: она помечена ``heuristic`` и пересчитывается для затронутых языков.
 """
 
+import json
 import posixpath
 from typing import TYPE_CHECKING, Any
 
-from atlas.model import EdgeKind, Provenance
+from atlas.model import FLAG_ABSTRACT, EdgeKind, Provenance
 
 if TYPE_CHECKING:
     from atlas.store.db import Store
@@ -16,9 +17,14 @@ if TYPE_CHECKING:
 VIA = "names.single-implementation"
 
 
-def rebuild(store: Store) -> int:
-    """Пересчитать рёбра правила; вернуть их число."""
-    store.delete_edges_by_via(VIA)
+def rebuild(store: Store, languages: set[str]) -> int:
+    """Пересчитать догадки для затронутых языков и вернуть их число."""
+    selected = json.dumps(sorted(languages))
+    store.execute(
+        "DELETE FROM edges WHERE provenance = 'heuristic' AND via = ? "
+        "AND origin_file IN (SELECT id FROM files WHERE language IN (SELECT value FROM json_each(?)))",
+        (VIA, selected),
+    )
     rows = store.execute(
         """
         SELECT e.source, e.line, e.col, e.origin_file, m.name, i.id, i.language
@@ -26,8 +32,9 @@ def rebuild(store: Store) -> int:
         JOIN nodes m ON m.id = e.target AND m.kind = 'method'
         JOIN edges c ON c.target = m.id AND c.kind = 'contains'
         JOIN nodes i ON i.id = c.source AND i.kind = 'interface'
-        WHERE e.kind = 'calls'
-        """
+        WHERE e.kind = 'calls' AND i.language IN (SELECT value FROM json_each(?))
+        """,
+        (selected,),
     ).fetchall()
     implementations: dict[tuple[int, str], int | None] = {}
     edges: list[tuple[object, ...]] = []
@@ -72,7 +79,25 @@ def implementing_methods(
     Returns:
         Кортежи ``(id, путь, первая строка, последняя строка)`` по пути и строке.
     """
-    separator = "::" if language == "php" else "."
+    if language == "php":
+        # WHY: абстрактное объявление в базовом классе не даёт реализации.
+        # Владелец метода известен из contains, один запрос на все классы.
+        return [
+            (int(row[0]), str(row[1]), int(row[2]), int(row[3]))
+            for row in store.execute(
+                """
+                SELECT m.id, m.path, m.start_line, m.end_line
+                FROM edges e
+                JOIN nodes n ON n.id = e.source AND n.kind IN ('class', 'enum')
+                JOIN edges c ON c.source = n.id AND c.kind = 'contains'
+                JOIN nodes m ON m.id = c.target AND m.kind = 'method'
+                WHERE e.target = ? AND e.kind = 'implements'
+                  AND m.name = ? COLLATE NOCASE AND (m.flags & ?) = 0
+                ORDER BY m.path, m.start_line
+                """,
+                (interface_id, method, FLAG_ABSTRACT),
+            )
+        ]
     classes = store.execute(
         "SELECT n.id, n.qualified_name, n.path, n.codebase FROM edges e "
         "JOIN nodes n ON n.id = e.source "
@@ -81,7 +106,7 @@ def implementing_methods(
     ).fetchall()
     found: list[tuple[int, str, int, int]] = []
     for class_id, qualified_name, path, codebase in classes:
-        qualified = f"{qualified_name}{separator}{method}"
+        qualified = f"{qualified_name}.{method}"
         if language == "go":
             row = _go_method(store, qualified, path, codebase)
         else:

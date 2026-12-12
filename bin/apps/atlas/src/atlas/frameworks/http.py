@@ -15,10 +15,10 @@
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from atlas.frameworks.routes import Match, allows, compile_path, match
+from atlas.frameworks.routes import Match, allows, compile_path, match_parts, split_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -95,6 +95,33 @@ def method_of(call: Call) -> str:
     return found.group(1).upper() if found is not None else ""
 
 
+@dataclass(slots=True)
+class _Prefix:
+    """Индексы маршрутов под общим буквальным префиксом."""
+
+    children: dict[str, _Prefix] = field(default_factory=dict)
+    stops: list[int] = field(default_factory=list)
+    subtree: list[int] = field(default_factory=list)
+
+    def candidates(self, parts: tuple[str, ...]) -> list[int]:
+        candidates: list[int] = []
+        node = self
+        for part in parts:
+            # WHY: вставка совпадает с любым продолжением, а параметр в шаблоне
+            # обрывает буквальный префикс. Оба случая проверит полный сопоставитель.
+            if "{}" in part:
+                candidates.extend(node.subtree)
+                break
+            candidates.extend(node.stops)
+            if part not in node.children:
+                break
+            node = node.children[part]
+        else:
+            candidates.extend(node.stops)
+        candidates.sort()
+        return candidates
+
+
 def link(
     calls: Iterable[Call],
     endpoints: Sequence[Endpoint],
@@ -103,7 +130,19 @@ def link(
 ) -> BridgeReport:
     """Сопоставить вызовы с маршрутами."""
     wrappers = tuple(wrappers)
-    compiled = [(endpoint, compile_path(endpoint.path)) for endpoint in endpoints]
+    compiled = [compile_path(endpoint.path) for endpoint in endpoints]
+    root = _Prefix()
+    for index, route in enumerate(compiled):
+        node = root
+        node.subtree.append(index)
+        for segment in route:
+            if segment.kind != "static":
+                break
+            if segment.text not in node.children:
+                node.children[segment.text] = _Prefix()
+            node = node.children[segment.text]
+            node.subtree.append(index)
+        node.stops.append(index)
     links: list[Link] = []
     guessed = ambiguous = unmatched = 0
     for call in calls:
@@ -112,12 +151,14 @@ def link(
         path, app, via = _bridged(call, bridges)
         method = method_of(call)
         best: list[tuple[Endpoint, Match]] = []
-        for endpoint, segments in compiled:
+        parts = split_path(path)
+        for index in root.candidates(parts):
+            endpoint = endpoints[index]
             if app is not None and app not in endpoint.apps:
                 continue
             if not allows(endpoint.methods, method):
                 continue
-            found = match(segments, path)
+            found = match_parts(compiled[index], parts)
             if found is None:
                 continue
             if not best or found.score > best[0][1].score:

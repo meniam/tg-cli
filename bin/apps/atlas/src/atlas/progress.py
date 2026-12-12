@@ -47,20 +47,30 @@ class Progress:
             self._last_print = now
             self._write(self._line(now), transient=self._tty)
 
-    def finish(self) -> None:
-        """Закончить этап: итог со временем и скоростью."""
+    def finish(self, *, split: tuple[str, float] | None = None) -> None:
+        """Закончить этап, при необходимости выделив время вложенной работы."""
         now = time.monotonic()
+        if split is not None:
+            # Разбор и запись идут вперемешку. Показываем, сколько времени
+            # основной процесс ждал разбора и сколько провёл за записью.
+            phase, seconds = split
+            self._finish(now - seconds)
+            self._phase = phase
+            self._started = now - seconds
+        self._finish(now)
+
+    def _finish(self, now: float) -> None:
         self.phases_ms[self._phase] = int((now - self._started) * 1000)
         if self._enabled:
             self._write(self._line(now) + " done")
 
     def _line(self, now: float) -> str:
         elapsed = max(now - self._started, 1e-6)
-        rate = self._done / elapsed
+        rate = f"{self._done / elapsed:,.0f}".replace(",", " ")
         percent = f" {self._done * 100 // self._total}%" if self._total else ""
         return (
             f"atlas: {self._phase}: {self._done}/{self._total}{percent}, "
-            f"{rate:,.0f}/s, {elapsed:.1f} s".replace(",", " ")
+            f"{rate}/s, {elapsed:.1f} s"
         )
 
     def _write(self, line: str, *, transient: bool = False) -> None:

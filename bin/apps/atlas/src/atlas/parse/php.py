@@ -5,7 +5,9 @@ namespace. Разрешателю остаётся найти узел по по
 определяется из типов свойств и параметров и из присваиваний ``new``.
 """
 
+import math
 import re
+from collections import ChainMap
 from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -36,7 +38,7 @@ from atlas.parse.common import (
 from atlas.parse.grammars import parser_for
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, MutableMapping
 
     from tree_sitter import Node as TsNode
 
@@ -48,7 +50,7 @@ _TYPE_DECLARATIONS = {
     "trait_declaration": NodeKind.TRAIT,
     "enum_declaration": NodeKind.ENUM,
 }
-_NAME_TYPES = frozenset({"name", "qualified_name"})
+_NAME_TYPES = frozenset({"name", "qualified_name", "relative_name"})
 _NESTED_SCOPES = frozenset(
     {
         "class_declaration",
@@ -57,8 +59,20 @@ _NESTED_SCOPES = frozenset(
         "enum_declaration",
         "function_definition",
         "method_declaration",
+        "anonymous_function",
+        "arrow_function",
     }
 )
+_BODY_REFS = _NESTED_SCOPES | {
+    "member_call_expression",
+    "nullsafe_member_call_expression",
+    "scoped_call_expression",
+    "function_call_expression",
+    "object_creation_expression",
+    "class_constant_access_expression",
+    "binary_expression",
+    "catch_clause",
+}
 _PSEUDO_TYPES = frozenset(
     {
         "self",
@@ -170,7 +184,7 @@ class _Scope:
     def __init__(self, class_fqcn: str | None, parent_fqcn: str | None) -> None:
         self.class_fqcn = class_fqcn
         self.parent_fqcn = parent_fqcn
-        self.variables: dict[str, str | None] = {}
+        self.variables: MutableMapping[str, str | None] = {}
 
     def assign(self, variable: str, fqcn: str | None) -> None:
         # WHY: анализ не учитывает поток управления; переменная с двумя разными типами
@@ -212,11 +226,12 @@ class _PhpExtractor:
         self._statements(root.children)
 
     def _statements(self, statements: Iterable[TsNode]) -> None:
-        loose: list[TsNode] = []
+        scope = _Scope(None, None)
         for statement in statements:
             match statement.type:
                 case "namespace_definition":
                     self._namespace(statement)
+                    scope = _Scope(None, None)
                 case "namespace_use_declaration":
                     self._use(statement)
                 case kind if kind in _TYPE_DECLARATIONS:
@@ -226,10 +241,8 @@ class _PhpExtractor:
                         statement, class_fqcn=None, parent_fqcn=None, container=None
                     )
                 case _:
-                    loose.append(statement)
-        scope = _Scope(None, None)
-        for statement in loose:
-            self._scan_body(statement, self.file_id, scope)
+                    # WHY: следующий namespace заменит текущие импорты.
+                    self._scan_body(statement, self.file_id, scope)
 
     def _namespace(self, statement: TsNode) -> None:
         self.namespace = text(statement.child_by_field_name("name")).lstrip("\\")
@@ -325,7 +338,7 @@ class _PhpExtractor:
                 implements.extend(self._class_names(child, None))
         parent = extends[0] if kind is NodeKind.CLASS and extends else None
         scope = _Scope(fqcn, parent)
-        type_id = node_id(kind, self.path, fqcn)
+        type_id = self._unique_id(node_id(kind, self.path, fqcn), declaration)
         flags = (
             FLAG_ABSTRACT
             if any(c.type == "abstract_modifier" for c in declaration.children)
@@ -396,7 +409,7 @@ class _PhpExtractor:
                     self._constants(member, fqcn, type_id)
                 case "enum_case":
                     self._constant(member, fqcn, type_id)
-                case "method_declaration" | "use_declaration":
+                case "use_declaration":
                     pass
                 case _:
                     self._scan_body(member, type_id, scope)
@@ -450,6 +463,19 @@ class _PhpExtractor:
         )
         self._contains(container or self.file_id, function_id, declaration)
 
+        self._parameters(declaration, function_id, scope, container)
+        self._type_refs(return_type, function_id, scope)
+        if body is not None:
+            self._scan_body(body, function_id, scope)
+
+    def _parameters(
+        self,
+        declaration: TsNode,
+        function_id: str,
+        scope: _Scope,
+        container: str | None,
+    ) -> None:
+        class_fqcn = scope.class_fqcn
         parameters = declaration.child_by_field_name("parameters")
         if parameters is not None:
             for parameter in parameters.named_children:
@@ -461,19 +487,39 @@ class _PhpExtractor:
                     self._promoted_property(parameter, class_fqcn, container)
                 variable = text(parameter.child_by_field_name("name")).lstrip("$")
                 type_node = parameter.child_by_field_name("type")
-                fqcn = (
-                    self._single_type(type_node, scope)
-                    if type_node is not None
-                    else None
-                )
                 if variable:
-                    scope.assign(variable, fqcn)
+                    # WHY: параметр скрывает одноимённую захваченную переменную.
+                    scope.variables[variable] = (
+                        None
+                        if parameter.type == "variadic_parameter"
+                        else self._single_type(type_node, scope)
+                    )
                 self._attributes(parameter, function_id, scope)
                 self._type_refs(type_node, function_id, scope)
-        self._type_refs(return_type, function_id, scope)
+                default = parameter.child_by_field_name("default_value")
+                if default is not None:
+                    self._scan_body(default, function_id, scope)
+
+    def _nested_function(self, node: TsNode, source: str, outer: _Scope) -> None:
+        scope = _Scope(outer.class_fqcn, outer.parent_fqcn)
+        if node.type == "arrow_function":
+            # WHY: стрелочные функции читают внешние переменные по требованию.
+            # Копирование всей таблицы для каждой стрелки даёт квадратичное время.
+            scope.variables = ChainMap({}, outer.variables)
+        elif node.type == "anonymous_function":
+            for clause in node.named_children:
+                if clause.type != "anonymous_function_use_clause":
+                    continue
+                for captured in walk(clause):
+                    if captured.type == "variable_name":
+                        name = text(captured).lstrip("$")
+                        scope.variables[name] = outer.variables.get(name)
+        self._attributes(node, source, scope)
+        self._parameters(node, source, scope, None)
+        self._type_refs(node.child_by_field_name("return_type"), source, scope)
+        body = node.child_by_field_name("body")
         if body is not None:
-            self._collect_assignments(body, scope)
-            self._scan_body(body, function_id, scope)
+            self._scan_body(body, source, scope)
 
     def _properties(
         self, declaration: TsNode, class_fqcn: str, container: str, scope: _Scope
@@ -599,6 +645,13 @@ class _PhpExtractor:
         if type_node.type == "optional_type":
             inner = type_node.named_children
             return self._single_type(inner[0], scope) if inner else None
+        if type_node.type == "union_type":
+            types = [
+                child
+                for child in type_node.named_children
+                if child.type != "comment" and text(child).lower() != "null"
+            ]
+            return self._single_type(types[0], scope) if len(types) == 1 else None
         if type_node.type == "named_type":
             names = [c for c in type_node.named_children if c.type in _NAME_TYPES]
             return self.resolve_class(text(names[0]), scope) if names else None
@@ -790,30 +843,35 @@ class _PhpExtractor:
 
     # --- тела функций -------------------------------------------------------------------
 
-    def _collect_assignments(self, body: TsNode, scope: _Scope) -> None:
-        for node in walk(body, _NESTED_SCOPES):
-            if node.type != "assignment_expression":
-                continue
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if left is None or right is None or left.type != "variable_name":
-                continue
-            variable = text(left).lstrip("$")
-            if right.type == "object_creation_expression":
-                name_node = next(
-                    (c for c in right.named_children if c.type in _NAME_TYPES), None
-                )
-                fqcn = (
-                    self.resolve_class(text(name_node), scope)
-                    if name_node is not None
-                    else None
-                )
-                scope.assign(variable, fqcn)
-            else:
-                scope.assign(variable, None)
+    def _assignment(self, node: TsNode, scope: _Scope) -> None:
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        if left is None or right is None or left.type != "variable_name":
+            return
+        fqcn = None
+        if right.type == "object_creation_expression":
+            name_node = next(
+                (c for c in right.named_children if c.type in _NAME_TYPES), None
+            )
+            fqcn = self.resolve_class(text(name_node), scope)
+        scope.assign(text(left).lstrip("$"), fqcn)
 
     def _scan_body(self, body: TsNode, source: str, scope: _Scope) -> None:
-        nodes = [body, *walk(body, _NESTED_SCOPES)]
+        # WHY: для вызова нужен итог всех присваиваний в функции. За один обход
+        # собираем типы и откладываем только узлы, которые могут дать ссылки.
+        stack = [body]
+        nodes: list[TsNode] = []
+        while stack:
+            node = stack.pop()
+            kind = node.type
+            if kind == "assignment_expression":
+                self._assignment(node, scope)
+            elif kind in _BODY_REFS:
+                nodes.append(node)
+                if kind in _NESTED_SCOPES:
+                    continue
+            if node.named_child_count:
+                stack.extend(reversed(node.named_children))
         for node in nodes:
             match node.type:
                 case "member_call_expression" | "nullsafe_member_call_expression":
@@ -858,18 +916,16 @@ class _PhpExtractor:
                 case "catch_clause":
                     self._type_refs(node.child_by_field_name("type"), source, scope)
                 case "anonymous_function" | "arrow_function":
-                    parameters = node.child_by_field_name("parameters")
-                    if parameters is not None:
-                        for parameter in parameters.named_children:
-                            self._type_refs(
-                                parameter.child_by_field_name("type"), source, scope
-                            )
-                case _ if node.type in _TYPE_DECLARATIONS or node.type in {
-                    "function_definition",
-                    "method_declaration",
-                }:
-                    if node is not body:
-                        self._statements([node])
+                    self._nested_function(node, source, scope)
+                case "method_declaration":
+                    # WHY: у анонимного класса нет узла. Его методы принадлежат
+                    # файлу и не наследуют $this или переменные внешней функции.
+                    self._nested_function(node, self.file_id, _Scope(None, None))
+                case _ if (
+                    node.type in _TYPE_DECLARATIONS
+                    or node.type == "function_definition"
+                ):
+                    self._statements([node])
 
     def _member_call(self, node: TsNode, source: str, scope: _Scope) -> None:
         name_node = node.child_by_field_name("name")
@@ -934,11 +990,10 @@ class _PhpExtractor:
         self.nodes.append(node)
 
     def _unique_id(self, candidate: str, declaration: TsNode) -> str:
-        return (
-            candidate
-            if candidate not in self._ids
-            else f"{candidate}:{line(declaration)}"
-        )
+        if candidate not in self._ids:
+            return candidate
+        by_line = f"{candidate}:{line(declaration)}"
+        return by_line if by_line not in self._ids else f"{by_line}:{col(declaration)}"
 
     def _contains(self, source: str, target: str, declaration: TsNode) -> None:
         self.edges.append(
@@ -979,14 +1034,22 @@ def _use_type(node: TsNode) -> str | None:
 
 
 def _int(value: str) -> int | str:
+    digits = value.replace("_", "")
+    # WHY: двоичные и шестнадцатеричные литералы обходят предел длины int
+    # в Python, но падают при записи десятичного числа в JSON. 512 цифр hex
+    # дают до 617 десятичных цифр при минимальном пороге Python в 640.
+    if len(digits) > 512:
+        return value
+    legacy_octal = len(digits) > 1 and digits.startswith("0") and digits[1].isdigit()
     try:
-        return int(value.replace("_", ""), 0)
+        return int(digits, 8 if legacy_octal else 0)
     except ValueError:
         return value
 
 
 def _float(value: str) -> float | str:
     try:
-        return float(value.replace("_", ""))
+        number = float(value.replace("_", ""))
     except ValueError:
         return value
+    return number if math.isfinite(number) else value

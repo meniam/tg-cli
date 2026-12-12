@@ -82,8 +82,10 @@ def load(path: Path) -> list[Question]:
             items = tomllib.loads(raw.decode("utf-8")).get("query", [])
         else:
             items = json.loads(raw.decode("utf-8")).get("questions", [])
-    except (ValueError, AttributeError) as error:
+    except (ValueError, AttributeError, RecursionError) as error:
         raise AtlasError(f"{path}: cannot parse the questions file: {error}") from error
+    if not isinstance(items, list):
+        raise AtlasError(f"{path}: questions must be an array")
     questions: list[Question] = []
     for position, item in enumerate(items, start=1):
         questions.extend(_expand(item, f"{path.name} #{position}"))
@@ -115,13 +117,19 @@ def _expand(item: object, where: str) -> list[Question]:
     args: list[str] = list(raw_args)
     expect: list[str] = list(raw_expect)
     scope = item.get("scope", [])
-    for name in [scope] if isinstance(scope, str) else scope:
-        args = [*args, "--scope", str(name)]
+    for name in _strings(
+        [scope] if isinstance(scope, str) else scope, f"{where}.scope"
+    ):
+        args.extend(("--scope", name))
     base_id = str(item.get("id") or args[0])
     kind = str(item.get("kind") or item.get("type") or "query")
-    forbid = item.get("forbid", [])
-    k = int(item.get("k", DEFAULT_K))
-    names = item.get("each", [None])
+    forbid = _strings(item.get("forbid", []), f"{where}.forbid")
+    k = item.get("k", DEFAULT_K)
+    if type(k) is not int or k < 1:
+        raise AtlasError(f"{where}.k: positive integer expected")
+    names: Sequence[str | None] = (
+        _strings(item["each"], f"{where}.each") if "each" in item else [None]
+    )
     return [
         Question(
             id=base_id if name is None else f"{base_id}-{name}",
@@ -133,6 +141,12 @@ def _expand(item: object, where: str) -> list[Question]:
         )
         for name in names
     ]
+
+
+def _strings(value: object, where: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
+        raise AtlasError(f"{where}: array of strings expected")
+    return value
 
 
 def _fill(text: str, name: str | None) -> str:

@@ -15,13 +15,15 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
+lazy import yaml
 
 from atlas.frameworks.routes import RouteSpec, Target
 from atlas.model import EdgeKind
+from atlas.scan import is_project_path, read_source
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
@@ -38,7 +40,7 @@ _API_OPERATIONS: dict[str, tuple[str, str]] = {
     "httpoperation": ("", ""),
 }
 _ITEM_OPERATIONS = frozenset({"get", "put", "patch", "delete"})
-_DEFAULT_OPERATIONS = ("get", "getcollection", "post", "put", "patch", "delete")
+_DEFAULT_OPERATIONS = ("Get", "GetCollection", "Post", "Put", "Patch", "Delete")
 _FORMAT_SUFFIX = re.compile(r"\.\{_format\}$")
 _MAX_INCLUDE_DEPTH = 8
 
@@ -112,8 +114,22 @@ class PhpClass:
 # --- конфигурация: край файловой системы ----------------------------------------------
 
 
-class _Loader(yaml.SafeLoader):
-    """Загрузчик, который принимает теги Symfony как обычные значения."""
+@cache
+def _loader() -> type[yaml.SafeLoader]:
+    # WHY: проверка времени изменения конфигов нужна каждому запросу, а загрузчик
+    # YAML — только при чтении маршрутов Symfony.
+    class _Loader(yaml.SafeLoader):
+        """Загрузчик, который принимает теги Symfony как обычные значения."""
+
+        def construct_scalar(self, node: yaml.ScalarNode | yaml.MappingNode) -> str:
+            """Экранированные строки YAML должны быть допустимы для путей и SQLite."""
+            value = super().construct_scalar(node)
+            if "\x00" in value or re.search(r"[\ud800-\udfff]", value):
+                raise yaml.YAMLError("Invalid Unicode scalar")
+            return value
+
+    _Loader.add_multi_constructor("!", _any_tag)
+    return _Loader
 
 
 def _any_tag(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> object:
@@ -126,62 +142,100 @@ def _any_tag(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> object:
     return None
 
 
-_Loader.add_multi_constructor("!", _any_tag)
-
-
 def detect(codebase_dir: Path) -> bool:
     """Есть ли Symfony в кодовой базе: ``symfony/framework-bundle`` в ``composer.json``."""
     try:
-        data = json.loads((codebase_dir / "composer.json").read_text(encoding="utf-8"))
-    except OSError, ValueError:
+        data = json.loads(read_source(codebase_dir, "composer.json"))
+    except OSError, ValueError, RecursionError:
         return False
     if not isinstance(data, dict):
         return False
-    required = {**data.get("require", {}), **data.get("require-dev", {})}
-    return "symfony/framework-bundle" in required
+    return any(
+        isinstance(section, dict) and "symfony/framework-bundle" in section
+        for section in (data.get("require"), data.get("require-dev"))
+    )
 
 
 def input_files(codebase_dir: Path) -> list[Path]:
     """Файлы, изменение которых меняет маршруты: YAML маршрутов и API Platform."""
     config = codebase_dir / "config"
     found = [config / "routes.yaml", codebase_dir / "composer.json"]
-    found += sorted((config / "routes").rglob("*.yaml"))
-    found += sorted((config / "packages").rglob("api_platform.yaml"))
-    return [path for path in found if path.is_file()]
+    for directory, pattern in (("routes", "*.yaml"), ("packages", "api_platform.yaml")):
+        parent = config / directory
+        if is_project_path(codebase_dir, parent):
+            found += sorted(parent.rglob(pattern))
+    return [
+        path for path in found if is_project_path(codebase_dir, path) and path.is_file()
+    ]
+
+
+@dataclass(slots=True)
+class _YamlFiles:
+    """Общий кэш контуров на время одной пересборки."""
+
+    root: Path
+    cache: dict[Path, object] = field(default_factory=dict)
+
+    def load(self, path: Path) -> object:
+        """Учитывать и отсутствующий импорт, чтобы увидеть его появление при синхронизации."""
+        if path not in self.cache:
+            if not path.is_relative_to(self.root):
+                return None
+            self.cache[path] = _load_yaml(self.root, path)
+        return self.cache[path]
 
 
 def read_contours(
-    codebase_dir: Path, envs: Iterable[str] | None = None
+    codebase_dir: Path,
+    envs: Iterable[str] | None = None,
+    *,
+    inputs: set[Path] | None = None,
 ) -> list[Contour]:
-    """Прочитать контуры кодовой базы; окружения — из каталогов ``config/routes`` и ``config/packages``."""
+    """Прочитать контуры кодовой базы и собрать зависимости YAML для следующей синхронизации."""
     config = codebase_dir / "config"
     if envs is None:
+        if inputs is not None:
+            # WHY: даже пустой каталог добавляет контур и включает его when@.
+            inputs.update((config / "routes", config / "packages"))
         names = {
             entry.name
             for parent in (config / "routes", config / "packages")
-            if parent.is_dir()
-            for entry in parent.iterdir()
-            if entry.is_dir()
+            if is_project_path(codebase_dir, parent) and parent.is_dir()
+            for entry in parent.glob("*")
+            if entry.is_dir(follow_symlinks=False)
         }
         envs = sorted(names) or [""]
-    return [_read_contour(codebase_dir, env) for env in envs]
+    files = _YamlFiles(codebase_dir)
+    contours = [
+        _read_contour(files, env)
+        for env in envs
+        if env == "" or (env not in {".", ".."} and Path(env).name == env)
+    ]
+    if inputs is not None:
+        inputs.update(files.cache)
+    return contours
 
 
-def _read_contour(codebase_dir: Path, env: str) -> Contour:
-    config = codebase_dir / "config"
-    files = sorted((config / "routes" / env).glob("*.yaml")) if env else []
-    files += sorted((config / "routes").glob("*.yaml"))
+def _read_contour(yaml_files: _YamlFiles, env: str) -> Contour:
+    config = yaml_files.root / "config"
+    routes_dir = config / "routes"
+    directories = [routes_dir / env, routes_dir] if env else [routes_dir]
+    files = [
+        path
+        for directory in directories
+        if is_project_path(yaml_files.root, directory)
+        for path in sorted(directory.glob("*.yaml"))
+    ]
     files.append(config / "routes.yaml")
     collected = _Collected()
     for path in files:
-        if path.is_file():
-            _read_routes(codebase_dir, path, env, collected, _Options(), 0)
+        _read_routes(yaml_files, path, env, collected, _Options(), ())
     return Contour(
         env=env,
         imports=tuple(collected.imports),
         routes=tuple(collected.routes),
         api=tuple(collected.api),
-        api_paths=_api_paths(codebase_dir, env),
+        api_paths=_api_paths(yaml_files, env),
     )
 
 
@@ -203,15 +257,19 @@ class _Options:
 
 
 def _read_routes(
-    codebase_dir: Path,
+    files: _YamlFiles,
     path: Path,
     env: str,
     collected: _Collected,
     outer: _Options,
-    depth: int,
+    parents: tuple[Path, ...],
 ) -> None:
-    data = _load_yaml(path)
-    origin = path.relative_to(codebase_dir).as_posix()
+    if path in parents or len(parents) > _MAX_INCLUDE_DEPTH:
+        return
+    data = files.load(path)
+    if not isinstance(data, dict):
+        return
+    origin = path.relative_to(files.root).as_posix()
     for name, entry in _entries(data, env):
         resource = entry.get("resource")
         options = _Options(
@@ -224,18 +282,15 @@ def _read_routes(
             kind = entry.get("type")
             if kind == "api_platform":
                 collected.api.append(ApiImport(options.prefix, origin))
-            elif resource.startswith("@") or kind not in {None, "attribute", "yaml"}:
+            elif resource.startswith("@") or kind not in (None, "attribute", "yaml"):
                 continue
             elif resource.endswith((".yaml", ".yml")):
                 target = _join(path.parent, resource)
-                if depth < _MAX_INCLUDE_DEPTH and target.is_file():
-                    _read_routes(
-                        codebase_dir, target, env, collected, options, depth + 1
-                    )
+                _read_routes(files, target, env, collected, options, (*parents, path))
             else:
                 relative = posixpath.normpath(
                     posixpath.join(
-                        path.parent.relative_to(codebase_dir).as_posix(), resource
+                        path.parent.relative_to(files.root).as_posix(), resource
                     )
                 )
                 collected.imports.append(
@@ -257,11 +312,13 @@ def _read_routes(
                 if isinstance(defaults, dict)
                 else ""
             )
-            if controller:
+            if not controller:
+                continue
+            for localized in _localized(entry["path"]):
                 collected.routes.append(
                     YamlRoute(
                         name=options.name_prefix + name,
-                        path=options.prefix + _localized(entry.get("path")),
+                        path=options.prefix + localized,
                         methods=_methods(entry.get("methods"), {}),
                         controller=controller,
                         host=options.host,
@@ -271,28 +328,30 @@ def _read_routes(
                 )
 
 
-def _entries(data: object, env: str) -> Iterator[tuple[str, dict[str, Any]]]:
+def _entries(
+    data: object, env: str, depth: int = 0
+) -> Iterator[tuple[str, dict[str, Any]]]:
     if not isinstance(data, dict):
         return
     for key, value in data.items():
         if not isinstance(key, str) or not isinstance(value, dict):
             continue
         if key.startswith("when@"):
-            if key.removeprefix("when@") == env:
-                yield from _entries(value, env)
+            if key.removeprefix("when@") == env and depth < _MAX_INCLUDE_DEPTH:
+                yield from _entries(value, env, depth + 1)
             continue
         yield key, value
 
 
-def _api_paths(codebase_dir: Path, env: str) -> tuple[str, ...] | None:
+def _api_paths(files: _YamlFiles, env: str) -> tuple[str, ...] | None:
     """Каталоги ресурсов API Platform из ``mapping.paths``, относительно кодовой базы."""
-    packages = codebase_dir / "config" / "packages"
+    packages = files.root / "config" / "packages"
     candidates = [packages / "api_platform.yaml"]
     if env:
         candidates.append(packages / env / "api_platform.yaml")
     paths: list[str] = []
     for candidate in candidates:
-        paths += _mapping_paths(candidate, env, 0)
+        paths += _mapping_paths(files, candidate, env, ())
     if not paths:
         return None
     return tuple(
@@ -303,17 +362,23 @@ def _api_paths(codebase_dir: Path, env: str) -> tuple[str, ...] | None:
     )
 
 
-def _mapping_paths(path: Path, env: str, depth: int) -> list[str]:
-    data = _load_yaml(path)
-    if not isinstance(data, dict) or depth > _MAX_INCLUDE_DEPTH:
+def _mapping_paths(
+    files: _YamlFiles, path: Path, env: str, parents: tuple[Path, ...]
+) -> list[str]:
+    if path in parents or len(parents) > _MAX_INCLUDE_DEPTH:
+        return []
+    data = files.load(path)
+    if not isinstance(data, dict):
         return []
     found: list[str] = []
     imports = data.get("imports")
     if isinstance(imports, list):
         for item in imports:
             resource = item.get("resource") if isinstance(item, dict) else item
-            if isinstance(resource, str):
-                found += _mapping_paths(_join(path.parent, resource), env, depth + 1)
+            if isinstance(resource, str) and resource.endswith((".yaml", ".yml")):
+                found += _mapping_paths(
+                    files, _join(path.parent, resource), env, (*parents, path)
+                )
     blocks = [data, data.get(f"when@{env}")] if env else [data]
     for block in blocks:
         if not isinstance(block, dict):
@@ -331,14 +396,21 @@ def _join(directory: Path, relative: str) -> Path:
     return Path(os.path.normpath(directory / relative))
 
 
-def _load_yaml(path: Path) -> object:
+def _load_yaml(root: Path, path: Path) -> object:
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        return yaml.load(text, Loader=_Loader)  # noqa: S506  # загрузчик на базе SafeLoader
-    except yaml.YAMLError:
+        text = read_source(root, path.relative_to(root).as_posix()).decode("utf-8")
+        return yaml.load(text, Loader=_loader())  # noqa: S506  # загрузчик на базе SafeLoader
+    # WHY: для ошибочных явных тегов !!bool, !!int и !!timestamp PyYAML
+    # выбрасывает KeyError, IndexError и AttributeError вместо YAMLError.
+    except (
+        OSError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+        yaml.YAMLError,
+        LookupError,
+        AttributeError,
+    ):
         return None
 
 
@@ -357,6 +429,11 @@ def routes(
     merged: dict[tuple[Any, ...], RouteSpec] = {}
     for contour in contours:
         for spec in _contour_routes(contour, classes, by_fqcn, constants, codebase):
+            if codebase not in {"", "."}:
+                origin = spec.meta["origin"]
+                for key in ("import", "yaml"):
+                    if origin.get(key):
+                        origin[key] = _project_path(codebase, origin[key])
             identity = (spec.owner, spec.framework, spec.path, spec.methods, spec.name)
             known = merged.get(identity)
             if known is None:
@@ -457,7 +534,7 @@ def _attribute_routes(
                         yield _spec(
                             php_class,
                             path=base + path,
-                            name=prefix.name + inner.name,
+                            name=prefix.name + inner.name if inner.name else "",
                             args=inner,
                             methods=inner.methods or prefix.methods,
                             host=inner.host or prefix.host,
@@ -539,10 +616,13 @@ def _imported(
         meta["host"] = attribute_import.host
     if attribute_import.condition and "condition" not in meta:
         meta["condition"] = attribute_import.condition
+    path = path.replace("//", "/") or "/"
     name = attribute_import.name_prefix + spec.name if spec.name else ""
+    if not name and not meta["controller"].endswith("::__invoke"):
+        name = f"{'|'.join(spec.methods) or 'ANY'} {path}"
     return RouteSpec(
         framework=spec.framework,
-        path=path.replace("//", "/") or "/",
+        path=path,
         methods=spec.methods,
         name=name,
         owner=spec.owner,
@@ -658,10 +738,11 @@ def _string(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _localized(value: object) -> str:
+def _localized(value: object) -> Iterator[str]:
     if isinstance(value, dict):
-        return next((item for item in value.values() if isinstance(item, str)), "")
-    return _string(value)
+        yield from (item for item in value.values() if isinstance(item, str))
+    elif isinstance(value, str):
+        yield value
 
 
 # --- API Platform ---------------------------------------------------------------------

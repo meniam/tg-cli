@@ -6,7 +6,6 @@
 
 import argparse
 import contextlib
-import difflib
 import json
 import os
 import re
@@ -14,24 +13,26 @@ import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+lazy import difflib
+lazy import sqlite3
 
 import atlas
-from atlas import check, evals, explore, query, search, status_parts
-from atlas.config import CONFIG_NAME, Config, discover, load, schema_text
 from atlas.errors import AtlasError, ExitCode
-from atlas.resolve.ansible import AnsibleResolver
-from atlas.resolve.ecmascript import EcmaResolver
-from atlas.resolve.go import GoResolver
-from atlas.resolve.go_modules import GoModules
-from atlas.resolve.index import NodeIndex
-from atlas.resolve.markdown import MarkdownResolver
-from atlas.resolve.modules import ModuleResolver
-from atlas.resolve.php import PhpResolver
-from atlas.resolve.python import PythonResolver
-from atlas.resolve.python_modules import PythonModules
-from atlas.resolve.resolver import Resolver
-from atlas.store.db import Store
-from atlas.sync import SyncReport, stale_files, synchronize, write_lock
+lazy from atlas import check, evals, explore, query, search, status_parts
+lazy from atlas.config import CONFIG_NAME, Config, discover, load, schema_text
+lazy from atlas.resolve.ansible import AnsibleResolver
+lazy from atlas.resolve.ecmascript import EcmaResolver
+lazy from atlas.resolve.go import GoResolver
+lazy from atlas.resolve.go_modules import GoModules
+lazy from atlas.resolve.index import NodeIndex
+lazy from atlas.resolve.markdown import MarkdownResolver
+lazy from atlas.resolve.modules import ModuleResolver
+lazy from atlas.resolve.php import PhpResolver
+lazy from atlas.resolve.python import PythonResolver
+lazy from atlas.resolve.python_modules import PythonModules
+lazy from atlas.resolve.resolver import Resolver
+lazy from atlas.store.db import Store
+lazy from atlas.sync import SyncReport, stale_files, synchronize, write_lock
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -141,6 +142,7 @@ Answer (JSON):
                    return type, 'use client', memo(...)
     route          framework, path, methods, route_name, apps, controller,
                    host, condition, operation, origin
+    path_inferred  true inside route when the URL is inferred from the resource name
     parent         enclosing symbol: name, file
     members        class members by kind: {"method": {"handle": 21}}
     incoming       who refers to the symbol, by link kind
@@ -244,7 +246,8 @@ Answer (JSON):
     explain        only with --explain: phrase (points per field for the whole
                    phrase), words (per query word: via word or synonym, its
                    weight, points per field), bonus (file_name_is_query,
-                   title_ends_with_query, identifier, scope)
+                   file_name_terms, method_is_term, title_starts_with_query,
+                   title_ends_with_query, identifier, identity, scope)
 Empty fields and defaults are omitted.""",
 }
 
@@ -340,7 +343,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     ),
     "schema": (
         "JSON Schema for .atlas.json, for editor hints",
-        "atlas schema > atlas.schema.json",
+        "atlas schema | jq .schema > atlas.schema.json",
     ),
     "init": (
         "put bin/atlas and a .atlas.json template into a project directory",
@@ -418,11 +421,11 @@ def main(
     if not rest and not arguments:
         sys.stdout.write(_overview())
         return int(ExitCode.OK)
-    if command == "help" or (not positional and {"-h", "--help"} & set(rest)):
-        return _help(positional[1] if len(positional) > 1 else None)
+    if not positional and {"-h", "--help"} & set(rest):
+        return _help(None)
     # WHY: «atlas query help» — то же, что «atlas query -h», во всех командах. Только когда
     # help — единственное слово после команды: «atlas query help me» ищет, а не справку.
-    if positional[1:] == [status_parts.HELP] and command in _COMMANDS:
+    if rest == [command, status_parts.HELP] and command in _COMMANDS:
         return _help(command)
     # WHY: команда, которой нечего делать без входа, без аргументов показывает справку;
     # команда-действие (status, sync, unresolved) выполняется.
@@ -433,6 +436,8 @@ def main(
         options = _parser().parse_args(arguments)
         command = options.command
         output = _output(options)
+        if command == "help":
+            return _help(options.topic)
         if command == "status":
             parts, wants_help = status_parts.requested(options.part)
             if wants_help:
@@ -449,8 +454,12 @@ def main(
             )
             sys.stderr.write(f"{message}\n\n{_usage_hint(str(error.details['usage']))}")
             return int(error.code)
+        error.details.pop("usage", None)
         _emit({"error": str(error), **error.details})
         return int(error.code)
+    except (OSError, sqlite3.Error, UnicodeError) as error:
+        _emit({"error": str(error)})
+        return int(ExitCode.ERROR)
     if output == "path":
         _emit_paths(result)
         return int(ExitCode.OK)
@@ -480,17 +489,24 @@ def _output(options: argparse.Namespace) -> str:
 def _without_common(arguments: Sequence[str]) -> list[str]:
     """Аргументы без общих опций и их значений: по остатку видно команду и её вход."""
     rest: list[str] = []
-    skip = False
-    for item in arguments:
-        if skip:
-            skip = False
-        elif item in {"-o", "--output"}:
-            skip = True
-        elif not (
-            item in {"-n", "--no-sync"}
-            or item.startswith("--output=")
-            or (item.startswith("-o") and len(item) > 2 and not item.startswith("--"))
-        ):
+    values = iter(arguments)
+    for item in values:
+        if item == "--":
+            rest.extend((item, *values))
+            break
+        if item in {"-n", "--no-sync"}:
+            continue
+        if item in {"-o", "--output"}:
+            output = next(values, "")
+        elif item.startswith("--output="):
+            output = item.partition("=")[2]
+        elif item.startswith("-o"):
+            output = item[2:].removeprefix("=")
+        else:
+            rest.append(item)
+            continue
+        # WHY: неверная опция должна дойти до argparse даже у команды без входа.
+        if output not in _OUTPUTS:
             rest.append(item)
     return rest
 
@@ -798,9 +814,28 @@ def _run(
         raise AtlasError(f"Unknown command: {options.command}")
 
     config = load(discover(launcher, environ))
-    store = Store.open(config.database_path)
-    try:
-        report = _sync(config, store, options)
+    no_sync = getattr(options, "no_sync", False)
+    lock = contextlib.nullcontext(False) if no_sync else write_lock(config)
+    with contextlib.ExitStack() as stack:
+        # WHY: даже открытие старой базы может пересоздать индекс. Только писатель
+        # вправе это делать, читатель сохраняет один снимок на весь ответ.
+        with lock as locked:
+            store = Store.open(config.database_path, read_only=not locked)
+            stack.callback(store.close)
+            if locked:
+                report = synchronize(
+                    config,
+                    store,
+                    resolver_factory=build_resolver,
+                    full=options.command == "sync" and options.full,
+                )
+            elif not no_sync:
+                sys.stderr.write(
+                    "atlas: another process is syncing the index, answering from the current one\n"
+                )
+            store.execute("BEGIN")
+            if not locked:
+                report = SyncReport(stale_files=stale_files(config, store))
         # WHY: полное состояние синхронизации нужно человеку в ``status``; агенту в остальных
         # командах важно только, что часть файлов не попала в индекс и ответ по ним устарел.
         full = options.command == "status"
@@ -810,25 +845,6 @@ def _run(
         if full and options.part:
             return status_parts.pick(result, status_parts.requested(options.part)[0])
         return result
-    finally:
-        store.close()
-
-
-def _sync(config: Config, store: Store, options: argparse.Namespace) -> SyncReport:
-    if getattr(options, "no_sync", False):
-        return SyncReport(stale_files=stale_files(config, store))
-    with write_lock(config) as locked:
-        if not locked:
-            sys.stderr.write(
-                "atlas: another process is syncing the index, answering from the current one\n",
-            )
-            return SyncReport(stale_files=stale_files(config, store))
-        return synchronize(
-            config,
-            store,
-            resolver_factory=build_resolver,
-            full=options.command == "sync" and options.full,
-        )
 
 
 def _command(
@@ -866,7 +882,7 @@ def _command(
                 store,
                 " ".join(options.words),
                 synonyms=config.synonyms,
-                limit=options.limit or default_limit,
+                limit=default_limit if options.limit is None else options.limit,
                 kinds=options.kind,
                 scopes=options.scope,
                 files_only=paths_only,
@@ -896,15 +912,19 @@ def _command(
                             config.root,
                             node,
                             code=options.code,
-                            limit=options.limit,
+                            limit=max(0, options.limit),
                         )
                         for node in found
                     ],
                 }
-            node = query.find_one(store, options.symbol)
+            node = query.require_one(store, options.symbol, found)
             return {
                 "node": query.node_card(
-                    store, config.root, node, code=options.code, limit=options.limit
+                    store,
+                    config.root,
+                    node,
+                    code=options.code,
+                    limit=max(0, options.limit),
                 )
             }
         case "incoming" | "outgoing":
@@ -925,7 +945,7 @@ def _command(
         case "unresolved":
             statuses = options.status or ["unresolved", "ambiguous"]
             return query.unresolved(
-                store, path=options.path, statuses=statuses, limit=options.limit
+                store, path=options.path, statuses=statuses, limit=max(0, options.limit)
             )
         case _:
             raise AtlasError(f"Unknown command: {options.command}")
@@ -950,9 +970,13 @@ def _evaluate(
     outcomes = []
     for question in questions:
         text, *flags = question.args
+        if any(a in {"-h", "--help"} for a in question.args):
+            raise AtlasError(f"{question.id}: help flags are not query arguments")
         query_options = parser.parse_args(
             ["query", text, *flags, "--limit", str(evals.FETCH_LIMIT)]
         )
+        if _output(query_options) == "path":
+            raise AtlasError(f"{question.id}: eval requires JSON query output")
         answer = _command(query_options, config, store)
         files = list(
             dict.fromkeys(
@@ -1039,24 +1063,29 @@ def _init(directory: Path) -> dict[str, Any]:
     """Положить пусковой файл и шаблон конфигурации, не перезаписывая существующие."""
     launcher = directory / "bin" / "atlas"
     config = directory / CONFIG_NAME
-    existing = [str(path) for path in (launcher, config) if path.exists()]
+    existing = [
+        str(path) for path in (launcher, config) if path.exists() or path.is_symlink()
+    ]
     if existing:
         raise AtlasError(
             "Files already exist, init does not overwrite them", existing=existing
         )
+    if launcher.parent.is_symlink():
+        raise AtlasError(
+            f"Launcher directory must not be a symbolic link: {launcher.parent}"
+        )
     source = _source_checkout()
     sources = (
-        f'# [tool.uv.sources]\n# atlas = {{ path = "{source}", editable = true }}\n'
+        f"# [tool.uv.sources]\n# atlas = {{ path = {json.dumps(str(source), ensure_ascii=False)}, editable = true }}\n"
         if source
         else ""
     )
     launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_text(_LAUNCHER_TEMPLATE.format(sources=sources), encoding="utf-8")
-    launcher.chmod(0o755)
-    config.write_text(
-        json.dumps(_CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    with launcher.open("x", encoding="utf-8") as handle:
+        handle.write(_LAUNCHER_TEMPLATE.format(sources=sources))
+        launcher.chmod(0o755)
+    with config.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(_CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n")
     return {"created": [str(launcher), str(config)]}
 
 
@@ -1088,7 +1117,7 @@ def build_resolver(
     return Resolver(
         index,
         PhpResolver(index),
-        EcmaResolver(index, ModuleResolver(paths, inputs.configs)),
+        EcmaResolver(index, ModuleResolver(paths, inputs.configs, track=index.track)),
         PythonResolver(index, PythonModules(paths)),
         GoResolver(index, GoModules(paths, inputs.configs)),
         AnsibleResolver(index),

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from atlas import boundaries, query, search
 from atlas.errors import AtlasError, ExitCode
 from atlas.resolve import implementations as implemented
+from atlas.scan import read_source
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -96,6 +97,7 @@ def explore(
     except AtlasError:
         hits = []
     in_name = search.name_matcher(text, synonyms)
+    ambiguous_names = {a["name"] for a in ambiguous}
     for hit in hits:
         if hit.get("scope") in _DOC_SCOPES:
             if len(docs) < MAX_DOCS:
@@ -114,6 +116,8 @@ def explore(
         if (
             found
             and found[0].kind != "file"
+            and found[0].name not in ambiguous_names
+            and found[0].qualified_name not in ambiguous_names
             and found[0].end_line > found[0].start_line
         ):
             found_by_search.append(found[0])
@@ -142,13 +146,20 @@ def explore(
         result["chain"] = _chain(chain_ids, nodes, graph)
     ordered = rank_nodes(ranks, nodes, core, scopes)
     files, more = select_fragments(ordered, core, max_files=max_files)
-    rendered, omitted = _render(root, files, budget)
+    core_nodes = [nodes[i] for i in core if i in nodes]
+    # WHY: фрагмент кода и найденные в нём границы должны видеть одну версию
+    # файла. Остальные файлы читаются только в _render и в памяти не остаются.
+    sources = {
+        path: _read_lines(root, path)
+        for path in dict.fromkeys(n.path for n in core_nodes if n.kind in _CALLABLE)
+    }
+    rendered, omitted = _render(root, files, budget, sources)
     result["files"] = rendered
     if more or omitted:
         result["more_files"] = sorted(set(more) | set(omitted))
     if docs:
         result["docs"] = docs
-    found_boundaries = _boundaries(store, root, [nodes[i] for i in core if i in nodes])
+    found_boundaries = _boundaries(store, sources, core_nodes)
     if found_boundaries:
         result["boundaries"] = found_boundaries
     result["impact"] = _impact(store, core, scopes)
@@ -433,10 +444,18 @@ def _chain(
     return steps
 
 
+def _read_lines(root: Path, path: str) -> list[str] | None:
+    try:
+        return read_source(root, path).decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
 def _render(
     root: Path,
     files: Mapping[str, Sequence[tuple[NodeRow, bool]]],
     budget: int,
+    sources: Mapping[str, list[str] | None],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Исходники с диска в момент ответа; сверх бюджета тела сворачиваются до сигнатур.
 
@@ -447,17 +466,14 @@ def _render(
     omitted: list[str] = []
     spent = 0
     for path, chosen in files.items():
-        try:
-            lines = (
-                (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
-            )
-        except OSError:
+        lines = sources[path] if path in sources else _read_lines(root, path)
+        if lines is None:
             omitted.append(path)
             continue
         shown: dict[int, str] = {}
         symbols: list[str] = []
         collapsed = False
-        for node, full in sorted(chosen, key=lambda item: item[0].start_line):
+        for node, full in chosen:
             end = min(node.end_line, len(lines))
             body = (
                 {n: lines[n - 1] for n in range(node.start_line, end + 1)}
@@ -508,7 +524,7 @@ def _numbered(shown: Mapping[int, str]) -> str:
 
 
 def _boundaries(
-    store: Store, root: Path, core: Sequence[NodeRow]
+    store: Store, sources: Mapping[str, list[str] | None], core: Sequence[NodeRow]
 ) -> list[dict[str, Any]]:
     """Места, где путь из ядра обрывается: динамический вызов, неоднозначность, интерфейс.
 
@@ -516,20 +532,11 @@ def _boundaries(
         Места обрыва по файлам и строкам, с ключом и кандидатами, если они известны.
     """
     found: dict[tuple[str, int], dict[str, Any]] = {}
-    cache: dict[str, list[str]] = {}
+    handlers: dict[str, list[str]] = {}
     for node in core:
-        if node.kind not in _CALLABLE:
+        if node.kind not in _CALLABLE or not (lines := sources[node.path]):
             continue
-        if node.path not in cache:
-            try:
-                cache[node.path] = (
-                    (root / node.path)
-                    .read_text(encoding="utf-8", errors="replace")
-                    .splitlines()
-                )
-            except OSError:
-                cache[node.path] = []
-        body = "\n".join(cache[node.path][node.start_line - 1 : node.end_line])
+        body = "\n".join(lines[node.start_line - 1 : node.end_line])
         for place in boundaries.find(body, node.language, node.start_line):
             entry: dict[str, Any] = {
                 "file": query.location(node.path, place.line),
@@ -538,7 +545,9 @@ def _boundaries(
             }
             if place.key:
                 entry["key"] = place.key
-                candidates = _key_candidates(store, place.key)
+                if place.key not in handlers:
+                    handlers[place.key] = _key_candidates(store, place.key)
+                candidates = handlers[place.key]
                 if candidates:
                     entry["candidates"] = candidates
             found.setdefault((node.path, place.line), entry)
@@ -608,8 +617,9 @@ def _ambiguous_refs(
         "ORDER BY f.path, r.line",
         list(ids),
     ).fetchall()
+    candidates = query.candidate_groups(store, (row[3] for row in rows if row[3]))
     for path, line, name, raw in rows:
-        yield str(path), int(line), str(name), query.candidate_files(store, raw or "[]")
+        yield str(path), int(line), str(name), candidates.get(raw, [])
 
 
 def _interface_calls(
