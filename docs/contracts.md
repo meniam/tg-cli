@@ -149,7 +149,9 @@ before it is linked to a generated final name without replacement. Documents use
 Telegram file hashes; photos use the expected size. Before publication the Daemon
 computes the final SHA-256 and returns it as `files[].sha256`. A mismatch, failure
 or cancellation removes the temporary file. The original file name and MIME type
-are untrusted. Dry runs do not write or request file parts.
+are untrusted. If chat access or the download directory is revoked during a
+download, the current temporary file is removed and the call fails; files already
+published remain. Dry runs do not write or request file parts.
 
 ## Authorization loss
 

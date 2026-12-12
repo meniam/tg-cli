@@ -90,3 +90,22 @@ func TestWriteParallelDirectoryReplacement(t *testing.T) {
 		t.Fatalf("outside file: %v", err)
 	}
 }
+
+func TestWriteParallelPublishRefused(t *testing.T) {
+	root := t.TempDir()
+	d, err := OpenDownloadDir([]string{root}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	denied := errors.New("denied")
+	_, err = d.WriteParallel(context.Background(), "refused", 3, 3, func(w io.Writer) error { _, err := w.Write([]byte("abc")); return err }, func() (func(), error) { return nil, denied })
+	if !errors.Is(err, denied) {
+		t.Fatalf("got %v", err)
+	}
+	for _, name := range []string{"refused", ".refused.part"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("file remains: %s: %v", name, err)
+		}
+	}
+}
