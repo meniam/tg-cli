@@ -195,7 +195,7 @@ is empty; with `--refresh` it takes every allowed one. A chat argument reads exa
 that chat again, even when a full read already happened, so it works like `--refresh`
 for one chat; the type rules still hold (a group, a supergroup or a channel, anything
 else is `not_found`), a chat the access lists close is never selected, and a chat the
-database does not know is `not_found`. The access lists are checked before the initial request and after its success. A retry after `FLOOD_WAIT` does not repeat those checks.
+database does not know is `not_found`. The access lists are checked before the initial request and after its success. After `FLOOD_WAIT`, the job checks access before retrying and again before saving the result.
 
 A successful read sets `full_synced_at` and clears `full_error`. A failure records
 the reason in `full_error`: for a Telegram error its type (`CHANNEL_PRIVATE`), for
