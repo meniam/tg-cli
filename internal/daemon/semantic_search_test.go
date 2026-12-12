@@ -678,3 +678,41 @@ func TestSemanticSearchForgetsTheModelInfoAfterAnEmbedFailure(t *testing.T) {
 		t.Fatalf("Info calls = %d, want 2: the failure must reset the cache", e.embedder.infoCalls)
 	}
 }
+
+type blockingInfoEmbedder struct{ entered chan struct{} }
+
+func (e *blockingInfoEmbedder) Info(ctx context.Context) (embed.ModelInfo, error) {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return embed.ModelInfo{}, ctx.Err()
+}
+func (e *blockingInfoEmbedder) Embed(context.Context, []string) ([][]float32, error) { return nil, nil }
+
+func TestModelInfoWaitIsCancellable(t *testing.T) {
+	var cache modelInfoCache
+	e := &blockingInfoEmbedder{entered: make(chan struct{}, 1)}
+	first, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = cache.get(first, e) }()
+	<-e.entered
+	second, cancelSecond := context.WithCancel(context.Background())
+	cancelSecond()
+	result := make(chan error, 1)
+	go func() { _, err := cache.get(second, e); result <- err }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want cancellation", err)
+		}
+	case <-time.After(10 * time.Millisecond):
+		cancelFirst()
+		<-done
+		t.Fatal("waiting for model info ignored cancellation")
+	}
+	cancelFirst()
+	<-done
+}

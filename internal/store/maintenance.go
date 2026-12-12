@@ -1,12 +1,30 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"time"
 )
+
+// CheckpointWAL checkpoints available frames without waiting for readers and
+// returns the current WAL file size.
+func (db *DB) CheckpointWAL(ctx context.Context) (int64, error) {
+	var busy, frames, checkpointed int
+	if err := db.write.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed); err != nil {
+		return 0, fmt.Errorf("checkpoint database WAL: %w", err)
+	}
+	info, err := os.Stat(db.path + "-wal")
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect database WAL: %w", err)
+	}
+	return info.Size(), nil
+}
 
 // Checkpoint folds the write-ahead journal of the database at path into the main
 // file and truncates the journal. It opens the file without migrating the

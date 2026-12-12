@@ -41,6 +41,46 @@ func mustGetJob(t *testing.T, db *DB, chat int64, id int) VoiceJob {
 	return j
 }
 
+func TestEnqueueVoiceBatchMatchesSingle(t *testing.T) {
+	ctx := context.Background()
+	a, b := openTestDB(t), openTestDB(t)
+	for _, db := range []*DB{a, b} {
+		setClock(db, 100)
+		for i := 1; i <= 3; i++ {
+			mustEnqueue(t, db, voiceJob(1, i, VoiceKindVoice, VoiceSourceBackfill, VoicePriorityBackfill), false)
+		}
+		if _, err := db.write.Exec(`UPDATE voice_queue SET state='running' WHERE message_id=2`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.write.Exec(`UPDATE voice_queue SET state='failed',reason='x',attempts=2 WHERE message_id=3`); err != nil {
+			t.Fatal(err)
+		}
+		setClock(db, 200)
+	}
+	jobs := []VoiceJob{
+		voiceJob(1, 1, VoiceKindVoice, VoiceSourceManual, VoicePriorityManual),
+		voiceJob(1, 2, VoiceKindVoice, VoiceSourceManual, VoicePriorityManual),
+		voiceJob(1, 3, VoiceKindVideo, VoiceSourceManual, VoicePriorityManual),
+		voiceJob(1, 4, VoiceKindVoice, VoiceSourceSync, VoicePrioritySync),
+	}
+	want := make([]VoiceEnqueueOutcome, 0, len(jobs))
+	for _, job := range jobs {
+		want = append(want, mustEnqueue(t, a, job, true))
+	}
+	got, err := b.EnqueueVoiceBatch(ctx, jobs, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+	for _, job := range jobs {
+		if actual, expected := mustGetJob(t, b, job.ChatID, job.MessageID), mustGetJob(t, a, job.ChatID, job.MessageID); actual != expected {
+			t.Errorf("job %d: %+v, want %+v", job.MessageID, actual, expected)
+		}
+	}
+}
+
 func TestVoiceQueueClaimsByPriorityThenAge(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()

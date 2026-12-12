@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,7 +18,7 @@ const convertStdoutLimit = 1 << 20
 // in and out must be absolute (the program runs in another directory) and out
 // must end in .wav. A timeout of zero or less means MinTimeout; the value is
 // capped at MaxTimeout. The caller removes out.
-func Convert(ctx context.Context, ffmpegPath, in, out string, timeout time.Duration) error {
+func Convert(ctx context.Context, ffmpegPath, in, out string, timeout time.Duration, maxBytes int64) error {
 	if ffmpegPath == "" {
 		return errors.New("ffmpeg: path is empty")
 	}
@@ -27,7 +28,10 @@ func Convert(ctx context.Context, ffmpegPath, in, out string, timeout time.Durat
 	if !strings.EqualFold(filepath.Ext(out), ".wav") {
 		return errors.New("ffmpeg: output must be a .wav file")
 	}
-	if _, err := run(ctx, convertSpec(ffmpegPath, in, out, timeout)); err != nil {
+	if maxBytes <= 0 {
+		return errors.New("ffmpeg: output size limit must be positive")
+	}
+	if _, err := run(ctx, convertSpec(ffmpegPath, in, out, timeout, maxBytes)); err != nil {
 		return err
 	}
 	info, err := os.Stat(out)
@@ -37,12 +41,15 @@ func Convert(ctx context.Context, ffmpegPath, in, out string, timeout time.Durat
 	if info.Size() == 0 {
 		return errors.New("ffmpeg: output file is empty")
 	}
+	if info.Size() >= maxBytes {
+		return errors.New("ffmpeg: output file reached the size limit")
+	}
 	return nil
 }
 
 // convertSpec is the fixed ffmpeg command line: no shell, audio only, mono,
 // 16 kHz, PCM16 WAV. The environment is empty because ffmpeg needs none.
-func convertSpec(ffmpegPath, in, out string, timeout time.Duration) spec {
+func convertSpec(ffmpegPath, in, out string, timeout time.Duration, maxBytes int64) spec {
 	return spec{
 		label: "ffmpeg",
 		path:  ffmpegPath,
@@ -50,6 +57,7 @@ func convertSpec(ffmpegPath, in, out string, timeout time.Duration) spec {
 			"-nostdin", "-v", "error", "-y",
 			"-i", in,
 			"-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+			"-fs", strconv.FormatInt(maxBytes, 10),
 			out,
 		},
 		env:       nil,

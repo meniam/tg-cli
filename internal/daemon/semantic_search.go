@@ -74,7 +74,14 @@ func (d *daemon) searchSemantic(ctx context.Context, params json.RawMessage) (an
 	if err != nil {
 		return nil, storeError(err)
 	}
-	leg, err := d.vectorLeg(ctx, p.Query, legSize, chatID, policy, minSimilarity)
+	candidateChats := make([]int64, 0, len(exact)+len(stemmed))
+	for _, m := range exact {
+		candidateChats = append(candidateChats, m.ChatID)
+	}
+	for _, m := range stemmed {
+		candidateChats = append(candidateChats, m.ChatID)
+	}
+	leg, err := d.vectorLeg(ctx, p.Query, legSize, chatID, policy, minSimilarity, candidateChats)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +155,7 @@ type vectorResult struct {
 // on the way, except the cancellation of the request, becomes a reason in
 // skipped: the search never fails because of the vector side. A leg that ran
 // but lost every hit to the threshold is not skipped.
-func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int64, policy access.Policy, minSimilarity float64) (vectorResult, error) {
+func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int64, policy access.Policy, minSimilarity float64, candidates ...[]int64) (vectorResult, error) {
 	if d.vectors == nil || d.embedder == nil {
 		if d.semanticFailure != "" {
 			return vectorResult{skipped: rpc.VectorSkippedError}, nil
@@ -179,17 +186,15 @@ func (d *daemon) vectorLeg(ctx context.Context, query string, k int, chatID *int
 	if err != nil {
 		return skip(err)
 	}
-	all, err := d.vectors.List(ctx)
+	var chats []int64
+	if len(candidates) != 0 {
+		chats = candidates[0]
+	}
+	metas, hasVectors, err := d.vectors.MetadataForChats(ctx, info.Name, info.Digest, chats)
 	if err != nil {
 		return skip(err)
 	}
-	var metas []vectors.FragmentMeta
-	for _, m := range all {
-		if m.Model == info.Name && m.ModelDigest == info.Digest {
-			metas = append(metas, m)
-		}
-	}
-	if len(metas) == 0 {
+	if !hasVectors {
 		return vectorResult{skipped: rpc.VectorSkippedIndexEmpty}, nil
 	}
 	embedded, err := d.embedder.Embed(callCtx, []string{query})
@@ -234,10 +239,19 @@ const semanticModelInfoTTL = time.Minute
 // modelInfoCache keeps the last successful answer of Embedder.Info. Failures
 // are never cached: the next search asks again.
 type modelInfoCache struct {
-	mu   sync.Mutex
-	info embed.ModelInfo
-	at   time.Time
-	now  func() time.Time // nil means time.Now; a test replaces it
+	mu         sync.Mutex
+	info       embed.ModelInfo
+	at         time.Time
+	now        func() time.Time // nil means time.Now; a test replaces it
+	loading    *modelInfoLoad
+	generation uint64
+}
+
+type modelInfoLoad struct {
+	ready      chan struct{}
+	info       embed.ModelInfo
+	err        error
+	generation uint64
 }
 
 func (c *modelInfoCache) clock() time.Time {
@@ -247,28 +261,57 @@ func (c *modelInfoCache) clock() time.Time {
 	return time.Now()
 }
 
-// get returns the cached answer while it is fresh and asks the embedder
-// otherwise. The lock is held during the call, so concurrent searches share one
-// lookup; the call is bounded by the context of the caller.
+// get shares an in-flight lookup while letting each waiter cancel independently.
 func (c *modelInfoCache) get(ctx context.Context, e embed.Embedder) (embed.ModelInfo, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.at.IsZero() && c.clock().Sub(c.at) < semanticModelInfoTTL {
-		return c.info, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return embed.ModelInfo{}, err
+		}
+		c.mu.Lock()
+		if !c.at.IsZero() && c.clock().Sub(c.at) < semanticModelInfoTTL {
+			info := c.info
+			c.mu.Unlock()
+			return info, nil
+		}
+		if flight := c.loading; flight != nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return embed.ModelInfo{}, ctx.Err()
+			case <-flight.ready:
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				c.mu.Lock()
+				stale := c.generation != flight.generation
+				c.mu.Unlock()
+				if stale {
+					continue
+				}
+				return flight.info, flight.err
+			}
+		}
+		flight := &modelInfoLoad{ready: make(chan struct{}), generation: c.generation}
+		c.loading = flight
+		c.mu.Unlock()
+		info, err := e.Info(ctx)
+		c.mu.Lock()
+		if err == nil && flight.generation == c.generation {
+			c.info, c.at = info, c.clock()
+		}
+		flight.info, flight.err = info, err
+		c.loading = nil
+		close(flight.ready)
+		c.mu.Unlock()
+		return info, err
 	}
-	info, err := e.Info(ctx)
-	if err != nil {
-		c.at = time.Time{}
-		return embed.ModelInfo{}, err
-	}
-	c.info, c.at = info, c.clock()
-	return info, nil
 }
 
 // reset forgets the cached answer.
 func (c *modelInfoCache) reset() {
 	c.mu.Lock()
 	c.at = time.Time{}
+	c.generation++
 	c.mu.Unlock()
 }
 

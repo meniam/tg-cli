@@ -117,21 +117,36 @@ func (db *DB) TrimChatMessages(ctx context.Context, chatID int64, limit int) (in
 	if limit < MinChatMessageLimit {
 		return 0, fmt.Errorf("message limit must be at least %d", MinChatMessageLimit)
 	}
-	count, err := db.CountChatMessages(ctx, chatID)
-	if err != nil || count <= limit {
-		return 0, err
+	tx, err := db.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, fmt.Errorf("begin cleanup boundary %d: %w", chatID, err)
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE chat_id=?`, chatID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count messages %d: %w", chatID, err)
+	}
+	if count <= limit {
+		return 0, nil
 	}
 	keep := ChatLimitKeep(limit)
 	var boundDate int64
 	var boundID int
-	err = db.read.QueryRowContext(ctx,
-		`SELECT date,id FROM messages WHERE chat_id=? ORDER BY date DESC, id DESC LIMIT 1 OFFSET ?`,
-		chatID, keep-1).Scan(&boundDate, &boundID)
+	query := `SELECT date,id FROM messages WHERE chat_id=? ORDER BY date DESC, id DESC LIMIT 1 OFFSET ?`
+	offset := keep - 1
+	if count-keep < keep {
+		query = `SELECT date,id FROM messages WHERE chat_id=? ORDER BY date, id LIMIT 1 OFFSET ?`
+		offset = count - keep
+	}
+	err = tx.QueryRowContext(ctx, query, chatID, offset).Scan(&boundDate, &boundID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("find cleanup boundary %d: %w", chatID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit cleanup boundary %d: %w", chatID, err)
 	}
 	removed := 0
 	for {

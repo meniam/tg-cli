@@ -137,18 +137,47 @@ func (db *DB) GetVoiceJob(ctx context.Context, chatID int64, messageID int) (Voi
 // The job's State, Reason, Attempts and times are ignored: a queued job starts
 // with no attempts at the current time.
 func (db *DB) EnqueueVoice(ctx context.Context, job VoiceJob, retry bool) (VoiceEnqueueOutcome, error) {
-	if err := validateVoiceJob(job); err != nil {
+	outcomes, err := db.EnqueueVoiceBatch(ctx, []VoiceJob{job}, retry)
+	if err != nil {
 		return VoiceUnchanged, err
+	}
+	return outcomes[0], nil
+}
+
+// EnqueueVoiceBatch applies the same queue rules to all jobs in one transaction.
+func (db *DB) EnqueueVoiceBatch(ctx context.Context, jobs []VoiceJob, retry bool) ([]VoiceEnqueueOutcome, error) {
+	for _, job := range jobs {
+		if err := validateVoiceJob(job); err != nil {
+			return nil, err
+		}
+	}
+	if len(jobs) == 0 {
+		return nil, nil
 	}
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
-		return VoiceUnchanged, fmt.Errorf("begin voice enqueue: %w", err)
+		return nil, fmt.Errorf("begin voice enqueue: %w", err)
 	}
 	defer tx.Rollback()
 	now := db.now().Unix()
+	outcomes := make([]VoiceEnqueueOutcome, 0, len(jobs))
+	for _, job := range jobs {
+		outcome, err := enqueueVoiceTx(ctx, tx, job, retry, now)
+		if err != nil {
+			return nil, err
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit voice enqueue: %w", err)
+	}
+	return outcomes, nil
+}
+
+func enqueueVoiceTx(ctx context.Context, tx *sql.Tx, job VoiceJob, retry bool, now int64) (VoiceEnqueueOutcome, error) {
 	var state string
 	var priority int
-	err = tx.QueryRowContext(ctx, `SELECT state,priority FROM voice_queue WHERE chat_id=? AND message_id=?`, job.ChatID, job.MessageID).Scan(&state, &priority)
+	err := tx.QueryRowContext(ctx, `SELECT state,priority FROM voice_queue WHERE chat_id=? AND message_id=?`, job.ChatID, job.MessageID).Scan(&state, &priority)
 	outcome := VoiceUnchanged
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -165,9 +194,6 @@ func (db *DB) EnqueueVoice(ctx context.Context, job VoiceJob, retry bool) (Voice
 	}
 	if err != nil {
 		return VoiceUnchanged, fmt.Errorf("save voice job: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return VoiceUnchanged, fmt.Errorf("commit voice enqueue: %w", err)
 	}
 	return outcome, nil
 }

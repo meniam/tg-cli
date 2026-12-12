@@ -80,7 +80,7 @@ func (db *DB) VoiceCandidates(ctx context.Context, q VoiceCandidateQuery) ([]Voi
 	}
 	query.WriteString(` LEFT JOIN transcriptions t ON t.chat_id=m.chat_id AND t.message_id=m.id`)
 	query.WriteString(` LEFT JOIN voice_queue v ON v.chat_id=m.chat_id AND v.message_id=m.id`)
-	query.WriteString(` WHERE m.media_type IN (` + placeholders(len(q.Kinds)) + `)`)
+	query.WriteString(` WHERE m.media_type IN ('voice','video_note','video') AND m.media_type IN (` + placeholders(len(q.Kinds)) + `)`)
 	for _, kind := range q.Kinds {
 		switch kind {
 		case VoiceKindVoice, VoiceKindVideoNote, VoiceKindVideo:
@@ -98,8 +98,8 @@ func (db *DB) VoiceCandidates(ctx context.Context, q VoiceCandidateQuery) ([]Voi
 	query.WriteString(cond)
 	args = append(args, condArgs...)
 	if q.After != nil {
-		query.WriteString(` AND (m.chat_id>? OR (m.chat_id=? AND m.id>?))`)
-		args = append(args, q.After.ChatID, q.After.ChatID, q.After.MessageID)
+		query.WriteString(` AND (m.chat_id,m.id)>(?,?)`)
+		args = append(args, q.After.ChatID, q.After.MessageID)
 	}
 	query.WriteString(` ORDER BY m.chat_id,m.id LIMIT ?`)
 	args = append(args, q.Limit)

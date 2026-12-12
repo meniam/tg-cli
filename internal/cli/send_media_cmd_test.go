@@ -140,6 +140,11 @@ func TestSendMediaCLIDryRunAndHints(t *testing.T) {
 
 func TestSendMediaCLITimeoutAndSchema(t *testing.T) {
 	a := &app{deps: Deps{CallTimeout: defaultCallTimeout}}
+	for _, method := range []string{rpc.MethodMessageForward, rpc.MethodMessageScheduledSendNow} {
+		if got := a.callTimeout(method); got != 600*time.Second {
+			t.Errorf("%s timeout = %s, want 10m", method, got)
+		}
+	}
 	if a.callTimeout(rpc.MethodMessageSendMedia) != 600*time.Second || a.callTimeout(rpc.MethodMessageSend) != 120*time.Second {
 		t.Fatalf("timeouts: media=%s send=%s", a.callTimeout(rpc.MethodMessageSendMedia), a.callTimeout(rpc.MethodMessageSend))
 	}

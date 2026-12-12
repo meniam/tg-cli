@@ -160,6 +160,7 @@ func (d *daemon) userProfile(ctx context.Context, raw json.RawMessage) (any, err
 	if err = d.store.UpsertPeople(ctx, []store.Person{person}); err != nil {
 		return nil, err
 	}
+	d.contactsGen++
 	return v, nil
 }
 
@@ -181,11 +182,10 @@ func (d *daemon) resolveProfilePerson(ctx context.Context, value string) (chatre
 		if !ok {
 			return ref, chat, err
 		}
-		d.phoneResolveMu.Lock()
-		defer d.phoneResolveMu.Unlock()
-		if err = ctx.Err(); err != nil {
+		if err = d.phoneResolveMu.Acquire(ctx); err != nil {
 			return ref, chat, err
 		}
+		defer d.phoneResolveMu.Release()
 		if err = d.phoneLimit.take(time.Now()); err != nil {
 			return ref, chat, err
 		}
@@ -227,9 +227,24 @@ func (d *daemon) changeBlock(ctx context.Context, raw json.RawMessage, block boo
 	return d.telegram(ctx).Unblock(ctx, ref)
 }
 func (d *daemon) syncContacts(ctx context.Context) ([]rpc.Contact, error) {
-	items, err := d.telegram(ctx).Contacts(ctx)
+	return d.syncContactsUsing(ctx, d.telegram(ctx).Contacts)
+}
+func (d *daemon) syncContactsUsing(ctx context.Context, fetch func(context.Context) ([]rpc.Contact, error)) ([]rpc.Contact, error) {
+	if err := d.contactsMu.Acquire(ctx); err != nil {
+		return nil, err
+	}
+	gen := d.contactsGen
+	d.contactsMu.Release()
+	items, err := fetch(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if err = d.contactsMu.Acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.contactsMu.Release()
+	if gen != d.contactsGen {
+		return items, nil
 	}
 	filter := chatFilter(d.policy())
 	people := make([]store.Person, 0, len(items))
@@ -241,6 +256,7 @@ func (d *daemon) syncContacts(ctx context.Context) ([]rpc.Contact, error) {
 	if err = d.store.ReplaceContacts(ctx, people, filter); err != nil {
 		return nil, err
 	}
+	d.contactsGen++
 	return items, nil
 }
 func (d *daemon) syncContactsAfterLogin(ctx context.Context, authorized <-chan struct{}) {
@@ -261,10 +277,6 @@ func (d *daemon) syncContactsAfterLogin(ctx context.Context, authorized <-chan s
 		case <-authorized:
 		}
 	}
-	if err := d.contactsMu.Acquire(ctx); err != nil {
-		return
-	}
-	defer d.contactsMu.Release()
 	if _, err = d.syncContacts(throttle.WithBackground(ctx)); err != nil && !errors.Is(err, context.Canceled) {
 		d.log.Warn("contact sync failed")
 	}
@@ -280,10 +292,6 @@ func (d *daemon) contactList(ctx context.Context, raw json.RawMessage) (any, err
 	if p.Limit == 0 {
 		p.Limit = 100
 	}
-	if err := d.contactsMu.Acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer d.contactsMu.Release()
 	var remote map[int64]rpc.Contact
 	if !p.Local {
 		if err := d.requireAccount(ctx); err != nil {
@@ -363,6 +371,7 @@ func (d *daemon) contactAdd(ctx context.Context, raw json.RawMessage) (any, erro
 	if err = d.store.UpsertPeople(ctx, []store.Person{person}); err != nil {
 		return nil, err
 	}
+	d.contactsGen++
 	return res, nil
 }
 func (d *daemon) contactDelete(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -394,6 +403,7 @@ func (d *daemon) contactDelete(ctx context.Context, raw json.RawMessage) (any, e
 	if err = d.store.SetContact(ctx, chat.ID, false); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	d.contactsGen++
 	return res, nil
 }
 func (d *daemon) contactSearch(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -442,5 +452,6 @@ func (d *daemon) contactSearch(ctx context.Context, raw json.RawMessage) (any, e
 	if err = d.saveContactPeople(ctx, people); err != nil {
 		return nil, err
 	}
+	d.contactsGen++
 	return result, nil
 }

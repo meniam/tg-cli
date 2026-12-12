@@ -221,8 +221,17 @@ func (w *voiceWorker) execute(ctx context.Context, run *voiceRun) voiceOutcome {
 	w.clearPause(rpc.VoicePausedEngineMissing)
 	now := w.clock.Now()
 	if job.Source != store.VoiceSourceManual {
+		if !w.flushVoiceUsage(context.WithoutCancel(ctx)) {
+			w.setPause("store", time.Time{})
+			return voiceReleased()
+		}
 		usage, err := d.store.VoiceUsage(ctx, localDay(now))
-		if err == nil && (usage.Files >= w.cfg.DailyFiles || usage.Bytes >= int64(w.cfg.DailyDownloadMB)<<20) {
+		if err != nil {
+			w.setPause("store", time.Time{})
+			return voiceReleased()
+		}
+		w.clearPause("store")
+		if usage.Files >= w.cfg.DailyFiles || usage.Bytes >= int64(w.cfg.DailyDownloadMB)<<20 {
 			w.setPause(rpc.VoicePausedBudget, nextLocalDay(now))
 			return voiceReleased()
 		}
@@ -247,8 +256,13 @@ func (w *voiceWorker) execute(ctx context.Context, run *voiceRun) voiceOutcome {
 	defer os.Remove(file.Path)
 	w.clearPause(rpc.VoicePausedOffline)
 	// The file crossed the network: it counts in the budget whatever follows.
-	if err := d.store.AddVoiceUsage(context.WithoutCancel(ctx), localDay(w.clock.Now()), 1, file.Size); err != nil {
+	w.pendingUsage = append(w.pendingUsage, pendingVoiceUsage{day: localDay(w.clock.Now()), bytes: file.Size})
+	for attempt := 0; attempt < 4 && !w.flushVoiceUsage(context.WithoutCancel(ctx)); attempt++ {
 		d.log.Warn("voice usage could not be recorded")
+		w.setPause("store", time.Time{})
+		if attempt < 3 && !w.sleep(ctx, time.Second) {
+			break
+		}
 	}
 	if ctx.Err() != nil {
 		return w.abort(run)
@@ -258,15 +272,17 @@ func (w *voiceWorker) execute(ctx context.Context, run *voiceRun) voiceOutcome {
 	wav := filepath.Join(w.dir, fmt.Sprintf("%d_%d.wav", job.ChatID, job.MessageID))
 	defer os.Remove(wav)
 	guess := info.Seconds
-	if guess <= 0 && job.Kind == store.VoiceKindVideo {
+	if guess <= 0 {
 		guess = w.maxVideoSeconds()
 	}
+	wavLimit := int64(guess * voiceBytesPerWavSecond)
 	if info.Seconds > 0 {
-		if err := w.engine.CheckDisk(w.dir, int64(info.Seconds*voiceBytesPerWavSecond)); err != nil {
-			return voiceFailed("disk")
-		}
+		wavLimit = (wavLimit*11 + 9) / 10
 	}
-	if err := w.engine.Convert(ctx, w.cfg.FFmpeg, file.Path, wav, w.engine.Timeout(guess)); err != nil {
+	if err := w.engine.CheckDisk(w.dir, wavLimit); err != nil {
+		return voiceFailed("disk")
+	}
+	if err := w.engine.Convert(ctx, w.cfg.FFmpeg, file.Path, wav, w.engine.Timeout(guess), wavLimit); err != nil {
 		if ctx.Err() != nil {
 			return w.abort(run)
 		}
@@ -311,12 +327,23 @@ func (w *voiceWorker) execute(ctx context.Context, run *voiceRun) voiceOutcome {
 	}); err != nil {
 		return voiceFailed("store")
 	}
-	d.triggerSemanticIndex()
+	d.triggerSemanticIndex(job.ChatID)
 	reason := ""
 	if text == "" {
 		reason = "no_speech"
 	}
 	return voiceDone(reason, file.Size)
+}
+
+func (w *voiceWorker) flushVoiceUsage(ctx context.Context) bool {
+	for len(w.pendingUsage) > 0 {
+		usage := w.pendingUsage[0]
+		if err := w.d.store.AddVoiceUsage(ctx, usage.day, 1, usage.bytes); err != nil {
+			return false
+		}
+		w.pendingUsage = w.pendingUsage[1:]
+	}
+	return true
 }
 
 // finishWithoutAudio ends the job of a video or a video note that has no audio
@@ -436,7 +463,7 @@ func voiceNetworkError(err error) bool {
 			// The client reports a broken connection as a Telegram error with a
 			// fixed message and the network error as its cause.
 			var ne net.Error
-			return errors.As(err, &ne) || strings.HasPrefix(re.Message, "telegram request failed:")
+			return errors.As(err, &ne) || strings.HasPrefix(re.Message, "telegram request failed:") || re.Message == "file part timed out"
 		}
 		return false
 	}

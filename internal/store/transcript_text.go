@@ -106,9 +106,16 @@ func refreshTranscribedSearchText(ctx context.Context, tx *sql.Tx, chatID int64,
 // that already have a finished transcription in line with it. It runs when the
 // database opens, so transcriptions saved before the word index knew about them
 // (or by an older program that wrote search_text without them) become
-// searchable without a schema migration. It is idempotent and touches only rows
-// whose search text differs; transcriptions are few, they are paid commands.
+// searchable without a schema migration. A completed pass is recorded in meta.
 func backfillTranscribedSearchText(ctx context.Context, db *sql.DB) error {
+	var version string
+	err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='transcript_backfill_version'`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read transcript backfill version: %w", err)
+	}
+	if version == "1" {
+		return nil
+	}
 	rows, err := db.QueryContext(ctx, `SELECT m.chat_id,m.id FROM transcriptions t JOIN messages m ON m.chat_id=t.chat_id AND m.id=t.message_id WHERE t.pending=0 AND t.text<>'' AND m.media_type IN ('voice','video_note')`)
 	if err != nil {
 		return fmt.Errorf("list transcribed messages: %w", err)
@@ -131,9 +138,6 @@ func backfillTranscribedSearchText(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("list transcribed messages: %w", err)
 	}
 	rows.Close()
-	if len(keys) == 0 {
-		return nil
-	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transcript backfill: %w", err)
@@ -143,6 +147,9 @@ func backfillTranscribedSearchText(ctx context.Context, db *sql.DB) error {
 		if err := refreshTranscribedSearchText(ctx, tx, k.chat, k.id); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('transcript_backfill_version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return fmt.Errorf("record transcript backfill version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transcript backfill: %w", err)

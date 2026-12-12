@@ -40,7 +40,7 @@ func TestFrameMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("heap measurement")
 	}
-	const n = 200
+	const n = MaxConnections
 	s := NewServer(nil)
 	runtime.GC()
 	var before, after runtime.MemStats

@@ -35,12 +35,13 @@ func realBackgroundSyncRandom(lo, hi time.Duration) time.Duration {
 // manager. It makes no Telegram request itself except the folder refresh, and
 // it only reads. It does not exist when the feature is off.
 type backgroundSync struct {
-	d      *daemon
-	cfg    BackgroundSyncConfig
-	cfgMu  sync.RWMutex
-	clock  historySyncClock
-	random backgroundSyncRandom
-	done   chan struct{}
+	d          *daemon
+	cfg        BackgroundSyncConfig
+	cfgMu      sync.RWMutex
+	clock      historySyncClock
+	random     backgroundSyncRandom
+	done       chan struct{}
+	cfgChanged chan struct{}
 
 	mu         sync.Mutex
 	running    bool
@@ -64,7 +65,7 @@ func newBackgroundSync(d *daemon, cfg BackgroundSyncConfig, clock historySyncClo
 	if random == nil {
 		random = realBackgroundSyncRandom
 	}
-	return &backgroundSync{d: d, cfg: cfg, clock: clock, random: random, done: make(chan struct{}), failed: make(map[int64]struct{})}
+	return &backgroundSync{d: d, cfg: cfg, clock: clock, random: random, done: make(chan struct{}), cfgChanged: make(chan struct{}, 1), failed: make(map[int64]struct{})}
 }
 
 func (s *backgroundSync) config() BackgroundSyncConfig {
@@ -77,6 +78,10 @@ func (s *backgroundSync) setConfig(cfg BackgroundSyncConfig) {
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()
+	select {
+	case s.cfgChanged <- struct{}{}:
+	default:
+	}
 }
 
 // startBackgroundSync launches the scheduler when the setting is on. Without it
@@ -195,6 +200,10 @@ func (s *backgroundSync) sleepUntil(ctx context.Context, t time.Time) bool {
 			return false
 		case <-timer.C():
 			timer.Stop()
+		case <-s.cfgChanged:
+			timer.Stop()
+			t = s.scheduleFrom(s.clock.Now())
+			s.setNext(t)
 		}
 	}
 }
@@ -212,15 +221,18 @@ func (s *backgroundSync) finish(result string) {
 		chat := *s.current
 		s.lastChat = &chat
 	}
+	if result != rpc.BackgroundSyncSkipped {
+		if s.current != nil {
+			s.d.triggerSemanticIndex(*s.current)
+		} else {
+			s.d.triggerSemanticIndex()
+		}
+	}
 	s.current = nil
 	s.lastRunAt = &unix
 	s.lastResult = result
 	s.nextRun = next
 	s.d.log.Info("background sync run ended", "result", result)
-	if result != rpc.BackgroundSyncSkipped {
-		// The run may have saved pages: the semantic index looks at them.
-		s.d.triggerSemanticIndex()
-	}
 }
 
 // runOnce is one run at now, inside the window. It returns the result for the
@@ -233,12 +245,33 @@ func (s *backgroundSync) runOnce(ctx context.Context, now time.Time) (string, bo
 	s.mu.Lock()
 	s.running = true
 	s.mu.Unlock()
-	_, end := s.windowOf(now)
-	endTimer := s.clock.NewTimer(end.Sub(now))
-	defer endTimer.Stop()
+	windowCtx, cancelWindow := context.WithCancel(ctx)
+	windowEnd := make(chan time.Time, 1)
+	windowDone := make(chan struct{})
+	go func() {
+		defer close(windowDone)
+		for {
+			current := s.clock.Now()
+			start, end := s.windowOf(current)
+			if current.Before(start) || !current.Before(end) {
+				windowEnd <- current
+				return
+			}
+			timer := s.clock.NewTimer(end.Sub(current))
+			select {
+			case <-windowCtx.Done():
+				timer.Stop()
+				return
+			case <-s.cfgChanged:
+			case <-timer.C():
+			}
+			timer.Stop()
+		}
+	}()
+	defer func() { cancelWindow(); <-windowDone }()
 
 	if s.foldersStale(ctx, now) {
-		switch s.refreshFolders(ctx, endTimer.C()) {
+		switch s.refreshFolders(ctx, windowEnd) {
 		case refreshStopped:
 			return "", false
 		case refreshWindowEnded:
@@ -278,7 +311,7 @@ func (s *backgroundSync) runOnce(ctx context.Context, now time.Time) (string, bo
 	s.current = &id
 	s.mu.Unlock()
 	d.log.Info("background sync started", "chat", chat.ID, "group", chat.Group)
-	return s.awaitJob(ctx, chat.ID, now, endTimer.C())
+	return s.awaitJob(ctx, chat.ID, now, windowEnd)
 }
 
 func (s *backgroundSync) pagePause() time.Duration {

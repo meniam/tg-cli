@@ -417,6 +417,7 @@ func (db *DB) UpsertPeople(ctx context.Context, people []Person) error {
 
 func upsertPeopleTx(ctx context.Context, tx *sql.Tx, people []Person, now int64) error {
 	const insert = `INSERT INTO people (` + personColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_name=excluded.last_name,phone=excluded.phone,bio=excluded.bio,is_bot=excluded.is_bot,is_contact=excluded.is_contact,deleted=excluded.deleted,raw=excluded.raw,last_seen_at=excluded.last_seen_at`
+	deletedIDs := make(map[int64]struct{})
 	for _, incoming := range people {
 		if rawDeleted(incoming.Raw) {
 			deleted := true
@@ -437,12 +438,20 @@ func upsertPeopleTx(ctx context.Context, tx *sql.Tx, people []Person, now int64)
 			return fmt.Errorf("upsert person %d: %w", p.ID, err)
 		}
 		if p.Deleted != nil && *p.Deleted {
-			// Every stored message of a deleted account is marked at once, so the
-			// old rows do not wait for a history read to learn it.
-			if _, err = tx.ExecContext(ctx, `UPDATE messages SET sender_deleted=1 WHERE sender_id=? AND sender_deleted=0`, p.ID); err != nil {
-				return fmt.Errorf("mark messages of deleted person %d: %w", p.ID, err)
-			}
+			deletedIDs[p.ID] = struct{}{}
 		}
+	}
+	ids := make([]any, 0, len(deletedIDs))
+	for id := range deletedIDs {
+		ids = append(ids, id)
+	}
+	for len(ids) > 0 {
+		n := min(len(ids), 500)
+		query := `UPDATE messages SET sender_deleted=1 WHERE sender_id IN (` + placeholders(n) + `) AND sender_deleted=0`
+		if _, err := tx.ExecContext(ctx, query, ids[:n]...); err != nil {
+			return fmt.Errorf("mark messages of deleted people: %w", err)
+		}
+		ids = ids[n:]
 	}
 	return nil
 }

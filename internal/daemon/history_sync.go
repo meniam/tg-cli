@@ -229,10 +229,9 @@ func (m *historySyncManager) setStateLocked(task *historySyncTask, state string,
 			close(task.final)
 		}
 	}
-	if state == rpc.HistorySyncDone {
-		// A finished load brings new messages for the semantic index. The trigger
-		// only sets a flag or sends on a buffered channel, so it never blocks here.
-		m.d.triggerSemanticIndex()
+	if !task.active() {
+		// A stopped load may have saved pages, including on failure or cancellation.
+		m.d.triggerSemanticIndex(task.ChatID)
 	}
 }
 
@@ -451,6 +450,12 @@ func (m *historySyncManager) run() {
 			m.runCatchupTask(task)
 		} else {
 			m.runTask(task)
+		}
+		m.mu.Lock()
+		optimize := task.State == rpc.HistorySyncDone && task.Loaded > 10000
+		m.mu.Unlock()
+		if optimize {
+			m.d.optimizeDatabases(m.ctx)
 		}
 		task.cancel()
 		m.mu.Lock()

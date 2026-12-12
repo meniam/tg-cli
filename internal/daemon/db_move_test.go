@@ -264,8 +264,16 @@ func TestMoveLegacyDatabaseRefusesADamagedSource(t *testing.T) {
 	// The pages are damaged in the main file, so the journal goes into it first:
 	// a checkpoint in the move would overwrite the damage with the journal pages.
 	audit04CheckpointFixture(t, old)
-	info, err := os.Stat(old)
+	fixture, err := sql.Open("sqlite", "file:"+old+"?mode=ro")
 	if err != nil {
+		t.Fatal(err)
+	}
+	var page int64
+	if err := fixture.QueryRow(`SELECT pageno FROM dbstat WHERE name='account_state' AND pagetype='leaf' LIMIT 1`).Scan(&page); err != nil {
+		fixture.Close()
+		t.Fatal(err)
+	}
+	if err := fixture.Close(); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.OpenFile(old, os.O_WRONLY, 0o600)
@@ -276,7 +284,7 @@ func TestMoveLegacyDatabaseRefusesADamagedSource(t *testing.T) {
 	for i := range damage {
 		damage[i] = 0xff
 	}
-	if _, err := f.WriteAt(damage, (info.Size()/4096/2)*4096); err != nil {
+	if _, err := f.WriteAt(damage, (page-1)*4096); err != nil {
 		f.Close()
 		t.Fatal(err)
 	}

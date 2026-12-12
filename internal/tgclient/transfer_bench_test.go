@@ -26,7 +26,7 @@ func BenchmarkTransferBaseline(b *testing.B) {
 				b.Fatal(err)
 			}
 			api := tg.NewClient(writeInvoker(func(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
-				permit, err := limiter.Acquire(throttle.WithBackground(ctx), throttle.General, "", nil)
+				permit, err := limiter.Acquire(throttle.WithBackground(ctx), throttle.General, "", 1, nil)
 				if err != nil {
 					return err
 				}

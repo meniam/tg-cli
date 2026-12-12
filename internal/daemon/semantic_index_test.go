@@ -161,12 +161,18 @@ func (f *semanticFixture) seed(chat int64, firstID int, start time.Time, n int) 
 	if err := f.db.UpsertMessages(context.Background(), msgs); err != nil {
 		f.t.Fatal(err)
 	}
+	if f.x.completed {
+		f.x.trigger(chat)
+	}
 }
 
 func (f *semanticFixture) edit(chat int64, id int, date time.Time, text string) {
 	f.t.Helper()
 	if err := f.db.UpsertMessages(context.Background(), []store.Message{{ChatID: chat, ID: id, Date: date.Unix(), Text: text, Raw: []byte(`{}`)}}); err != nil {
 		f.t.Fatal(err)
+	}
+	if f.x.completed {
+		f.x.trigger(chat)
 	}
 }
 
@@ -354,6 +360,7 @@ func TestSemanticIndexDeletedMessageChangesOrRemovesTheFragment(t *testing.T) {
 	if _, err := f.db.MarkMessagesDeleted(context.Background(), 1, []int{4}); err != nil {
 		t.Fatal(err)
 	}
+	f.x.trigger(1)
 	st := f.run()
 	got := f.list()
 	if st.Embedded != 1 || len(got) != 1 || got[0].Chars != 360 || got[0].LastID != 3 {
@@ -363,6 +370,7 @@ func TestSemanticIndexDeletedMessageChangesOrRemovesTheFragment(t *testing.T) {
 	if _, err := f.db.MarkMessagesDeleted(context.Background(), 1, []int{2, 3}); err != nil {
 		t.Fatal(err)
 	}
+	f.x.trigger(1)
 	st = f.run()
 	if st.Removed != 1 || st.Total != 0 || len(f.list()) != 0 {
 		t.Fatalf("a fragment that stopped being indexable stays: removed %d total %d stored %d", st.Removed, st.Total, len(f.list()))
@@ -672,5 +680,89 @@ func TestSemanticIndexBackgroundSyncRunTriggersExceptWhenSkipped(t *testing.T) {
 	bg.finish(rpc.BackgroundSyncDone)
 	if len(f.x.wake) != 1 {
 		t.Errorf("a finished run sent %d trigger signals, want 1", len(f.x.wake))
+	}
+}
+
+func TestSemanticIndexChecksModelBeforeReadingMessages(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.emb.set(func(e *fakeEmbedder) { e.infoErr = embed.ErrUnavailable })
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.run(); st.State != rpc.SemanticIndexUnavailable {
+		t.Fatalf("state = %q, want %q", st.State, rpc.SemanticIndexUnavailable)
+	}
+}
+
+func TestCleanPassReadsNothing(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.seedTwoConversations()
+	if st := f.run(); st.State != rpc.SemanticIndexIdle {
+		t.Fatalf("initial state = %q", st.State)
+	}
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.run(); st.State != rpc.SemanticIndexIdle {
+		t.Fatalf("clean pass state = %q, reason = %q", st.State, st.Reason)
+	}
+}
+
+func TestPerChatPassMatchesFullPass(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.x.cfg.Batch = 1000
+	ctx := context.Background()
+	if err := f.db.UpsertChats(ctx, []store.Chat{{ID: 3, Type: "group"}, {ID: 4, Type: "group"}, {ID: 5, Type: "group"}}); err != nil {
+		t.Fatal(err)
+	}
+	for id := int64(1); id < 5; id++ {
+		f.seed(id, 1, semanticT0.Add(-time.Hour), 3)
+	}
+	// The fifth chat crosses the 5,000-message page boundary.
+	f.seed(5, 1, semanticT0.Add(-100*time.Hour), 5005)
+	f.run()
+	if _, err := f.db.MarkMessagesDeleted(ctx, 3, []int{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	f.x.trigger(3)
+	if st := f.run(); st.State != rpc.SemanticIndexIdle || st.Removed != 1 {
+		t.Fatalf("after deletion: %+v", st)
+	}
+	msgs, err := f.db.MessagesForFragments(ctx, store.ChatFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frags, _ := fragmentsOf(msgs)
+	want := make(map[vectors.Key]fragment, len(frags))
+	for _, frag := range frags {
+		want[frag.key()] = frag
+	}
+	got := f.list()
+	if len(got) != len(want) {
+		t.Fatalf("got %d fragments, want %d", len(got), len(want))
+	}
+	for _, m := range got {
+		f, ok := want[m.Key()]
+		if !ok || m.LastID != f.span.LastID || m.TopicID != f.span.TopicID || m.StartsAt != f.span.StartsAt || m.EndsAt != f.span.EndsAt || m.TextHash != f.hash {
+			t.Errorf("unexpected fragment metadata for key %+v", m.Key())
+		}
+	}
+}
+
+func TestSemanticIndexIncrementalRetryKeepsCorrectCoverage(t *testing.T) {
+	f := newSemanticFixture(t)
+	f.seed(1, 1, semanticT0.Add(-9*time.Hour), 3)
+	f.run()
+	f.seed(1, 10, semanticT0.Add(-6*time.Hour), 3)
+	f.seed(1, 20, semanticT0.Add(-3*time.Hour), 3)
+	f.x.cfg.Batch = 1
+	_, calls, _ := f.emb.counts()
+	f.emb.set(func(e *fakeEmbedder) { e.embedErr = embed.ErrUnavailable; e.failOnCall = calls + 2 })
+	if st := f.run(); st.State != rpc.SemanticIndexUnavailable {
+		t.Fatalf("failed pass: %+v", st)
+	}
+	f.emb.set(func(e *fakeEmbedder) { e.embedErr = nil })
+	if st := f.run(); st.State != rpc.SemanticIndexIdle || st.Total != 3 || st.Indexed != 3 {
+		t.Fatalf("retried pass: %+v", st)
 	}
 }

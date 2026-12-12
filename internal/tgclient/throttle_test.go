@@ -3,9 +3,11 @@ package tgclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -135,23 +137,25 @@ func TestThrottleRequestClasses(t *testing.T) {
 		request bin.Encoder
 		class   throttle.Class
 		key     string
+		weight  int
 	}{
-		{"send message user", &tg.MessagesSendMessageRequest{Peer: user}, throttle.PrivateSend, "user:42"},
-		{"send media self", &tg.MessagesSendMediaRequest{Peer: &tg.InputPeerSelf{}}, throttle.PrivateSend, "self"},
-		{"send inline user", &tg.MessagesSendInlineBotResultRequest{Peer: user}, throttle.PrivateSend, "user:42"},
-		{"send album chat", &tg.MessagesSendMultiMediaRequest{Peer: &tg.InputPeerChat{ChatID: 51}}, throttle.GroupSend, "chat:51"},
-		{"forward destination", &tg.MessagesForwardMessagesRequest{FromPeer: user, ToPeer: channel}, throttle.GroupSend, "channel:53"},
-		{"user from message", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerUserFromMessage{UserID: 42}}, throttle.PrivateSend, "user:42"},
-		{"channel from message", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerChannelFromMessage{ChannelID: 53}}, throttle.GroupSend, "channel:53"},
-		{"unknown peer", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerEmpty{}}, throttle.GroupSend, "unknown"},
-		{"nil self peer", &tg.MessagesSendMessageRequest{Peer: (*tg.InputPeerSelf)(nil)}, throttle.GroupSend, "unknown"},
-		{"other method", &tg.MessagesGetHistoryRequest{}, throttle.General, ""},
+		{"send message user", &tg.MessagesSendMessageRequest{Peer: user}, throttle.PrivateSend, "user:42", 1},
+		{"send media self", &tg.MessagesSendMediaRequest{Peer: &tg.InputPeerSelf{}}, throttle.PrivateSend, "self", 1},
+		{"send inline user", &tg.MessagesSendInlineBotResultRequest{Peer: user}, throttle.PrivateSend, "user:42", 1},
+		{"send album chat", &tg.MessagesSendMultiMediaRequest{Peer: &tg.InputPeerChat{ChatID: 51}, MultiMedia: make([]tg.InputSingleMedia, 3)}, throttle.GroupSend, "chat:51", 3},
+		{"forward destination", &tg.MessagesForwardMessagesRequest{FromPeer: user, ToPeer: channel, ID: []int{1, 2}}, throttle.GroupSend, "channel:53", 2},
+		{"scheduled", &tg.MessagesSendScheduledMessagesRequest{Peer: user, ID: []int{1, 2}}, throttle.PrivateSend, "user:42", 2},
+		{"user from message", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerUserFromMessage{UserID: 42}}, throttle.PrivateSend, "user:42", 1},
+		{"channel from message", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerChannelFromMessage{ChannelID: 53}}, throttle.GroupSend, "channel:53", 1},
+		{"unknown peer", &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerEmpty{}}, throttle.GroupSend, "unknown", 1},
+		{"nil self peer", &tg.MessagesSendMessageRequest{Peer: (*tg.InputPeerSelf)(nil)}, throttle.GroupSend, "unknown", 1},
+		{"other method", &tg.MessagesGetHistoryRequest{}, throttle.General, "", 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			class, key := classifyRequest(tc.request)
-			if class != tc.class || key != tc.key {
-				t.Fatalf("got (%v, %q), want (%v, %q)", class, key, tc.class, tc.key)
+			class, key, weight := classifyRequest(tc.request)
+			if class != tc.class || key != tc.key || weight != tc.weight {
+				t.Fatalf("got (%v, %q, %d), want (%v, %q, %d)", class, key, weight, tc.class, tc.key, tc.weight)
 			}
 		})
 	}
@@ -519,5 +523,89 @@ func TestDialogWritesAreNotRetriedOnFloodWait(t *testing.T) {
 		if _, ok := tgerr.AsFloodWait(err); !ok || calls != 1 {
 			t.Fatalf("%T: calls=%d err=%v", request, calls, err)
 		}
+	}
+}
+
+func TestResolvePhoneIsNotRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newThrottleClock()
+		l := limiterWithClock(t, clock, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		invoke := throttleMiddleware(l).Handle(telegram.InvokeFunc(func(context.Context, bin.Encoder, bin.Decoder) error { calls++; return tgerr.New(420, "FLOOD_WAIT_1") }))
+		result := invokeAsync(invoke, ctx, &tg.ContactsResolvePhoneRequest{Phone: "15555550123"})
+		synctest.Wait()
+		select {
+		case err := <-result:
+			var re *rpc.Error
+			mapped := mapError(err)
+			if !errors.As(mapped, &re) || re.Code != rpc.CodeFloodWait || re.Data.(map[string]any)["retry_after_seconds"] != 1 || calls != 1 {
+				t.Fatalf("err=%v calls=%d", mapped, calls)
+			}
+		default:
+			t.Fatal("resolvePhone is waiting for an automatic retry")
+		}
+	})
+}
+
+func TestFilePartPreservesBackgroundMark(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		t.Run(fmt.Sprint(background), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := limiterWithClock(t, newThrottleClock(), nil)
+				l.PauseBackground(time.Hour)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if background {
+					ctx = throttle.WithBackground(ctx)
+				}
+				calls := 0
+				invoke := throttleMiddleware(l).Handle(telegram.InvokeFunc(func(context.Context, bin.Encoder, bin.Decoder) error { calls++; return nil }))
+				result := invokeAsync(invoke, ctx, &tg.UploadGetFileRequest{Limit: 4096})
+				transfer := make(chan error, 1)
+				go func() {
+					transfer <- authorizationTransfer(l)(ctx, nil, func(context.Context) error { calls++; return nil })
+				}()
+				synctest.Wait()
+				if background {
+					select {
+					case err := <-result:
+						t.Fatalf("background part returned %v", err)
+					default:
+					}
+					cancel()
+					if err := <-result; !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+				} else {
+					select {
+					case err := <-result:
+						if delay, ok := tgerr.AsFloodWait(err); !ok || delay != time.Hour {
+							t.Fatalf("error=%v", err)
+						}
+					default:
+						t.Fatal("manual part received the background mark")
+					}
+				}
+				if background {
+					if err := <-transfer; !errors.Is(err, context.Canceled) {
+						t.Fatalf("transfer error=%v", err)
+					}
+				} else {
+					select {
+					case err := <-transfer:
+						if delay, ok := tgerr.AsFloodWait(err); !ok || delay != time.Hour {
+							t.Fatalf("transfer error=%v", err)
+						}
+					default:
+						t.Fatal("manual authorization transfer waited during background flood")
+					}
+				}
+				if calls != 0 {
+					t.Fatalf("calls=%d", calls)
+				}
+			})
+		})
 	}
 }

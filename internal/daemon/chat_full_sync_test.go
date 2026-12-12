@@ -451,3 +451,113 @@ func TestAudit04_ChatFullSyncOneChatFollowsTheSelection(t *testing.T) {
 		})
 	}
 }
+
+type blockingFloodClock struct {
+	fakeChatFullClock
+	waiting chan struct{}
+}
+
+func (c *blockingFloodClock) Sleep(ctx context.Context, d time.Duration) bool {
+	if d == 3*time.Second {
+		close(c.waiting)
+		<-ctx.Done()
+		return false
+	}
+	return ctx.Err() == nil
+}
+
+func TestChatFullFloodWaitReleasesLease(t *testing.T) {
+	tg := &fakeChatFullTelegram{flooding: map[int64]bool{1: true}}
+	m, _, _ := chatFullFixture(t, "", tg)
+	clock := &blockingFloodClock{waiting: make(chan struct{})}
+	m.clock = clock
+	released := make(chan struct{}, 1)
+	m.telegram = func(ctx context.Context) (context.Context, chatFullTelegram, func(), error) {
+		return ctx, tg, func() { released <- struct{}{} }, nil
+	}
+	defer m.close()
+	if _, err := m.start(context.Background(), "1", false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-clock.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("flood wait did not start")
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("lease held during flood wait")
+	}
+}
+
+func TestChatFullCancelInterruptsFloodWait(t *testing.T) {
+	tg := &fakeChatFullTelegram{flooding: map[int64]bool{1: true}}
+	m, _, _ := chatFullFixture(t, "", tg)
+	clock := &blockingFloodClock{waiting: make(chan struct{})}
+	m.clock = clock
+	defer m.close()
+	if _, err := m.start(context.Background(), "1", false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-clock.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("flood wait did not start")
+	}
+	m.cancelJob()
+	if _, err := m.start(context.Background(), "2", false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(time.Second)
+	for {
+		for _, id := range tg.requests() {
+			if id == 2 {
+				return
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatal("new job blocked by cancelled flood wait")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestConcurrentChatFullStartKeepsFirstJob(t *testing.T) {
+	tg := &fakeChatFullTelegram{}
+	m, _, clock := chatFullFixture(t, "", tg)
+	blockWorker := make(chan struct{})
+	clock.onSleep = func(time.Duration) { <-blockWorker }
+	defer func() { close(blockWorker); m.close() }()
+	original := m.list
+	entered := make(chan int, 2)
+	gates := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	var mu sync.Mutex
+	calls := 0
+	m.list = func(ctx context.Context, filter store.ChatFilter, refresh bool) ([]store.FullSyncChat, error) {
+		mu.Lock()
+		i := calls
+		calls++
+		mu.Unlock()
+		entered <- i
+		<-gates[i]
+		return original(ctx, filter, refresh)
+	}
+	results := make(chan rpc.ChatFullJob, 2)
+	start := func() { job, _ := m.start(context.Background(), "", true); results <- job }
+	go start()
+	<-entered
+	go start()
+	<-entered
+	close(gates[0])
+	first := <-results
+	close(gates[1])
+	second := <-results
+	m.mu.Lock()
+	runID := m.runID
+	m.mu.Unlock()
+	if runID != 1 || first.StartedAt != second.StartedAt {
+		t.Fatalf("concurrent starts replaced the job: runID=%d first=%+v second=%+v", runID, first, second)
+	}
+}

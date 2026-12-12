@@ -3,10 +3,39 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
 
 	"tg-cli/internal/rpc"
 )
+
+func TestFoldersWithFourConcurrentReaders(t *testing.T) {
+	for _, pool := range []int{1, 4} {
+		t.Run(fmt.Sprintf("pool_%d", pool), func(t *testing.T) {
+			db := openTestDB(t)
+			ctx := context.Background()
+			if err := db.UpsertChats(ctx, []Chat{{ID: 1, Type: "group", Title: "one"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ReplaceFolders(ctx, []rpc.Folder{{ID: 1, Kind: "filter", Pinned: []rpc.FolderPeer{{ID: 1}}}}, ChatFilter{}); err != nil {
+				t.Fatal(err)
+			}
+			db.read.SetMaxOpenConns(pool)
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			errs := make(chan error, 8)
+			for range 8 {
+				go func() { _, err := db.Folders(ctx, ChatFilter{}); errs <- err }()
+			}
+			for range 8 {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // TestFolderListPinsFolderChats pins the composition of folders: explicit pinned,
 // include and exclude peers become rows of folder_chats with their kind, and a

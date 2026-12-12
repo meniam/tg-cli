@@ -139,18 +139,25 @@ func (d *daemon) backfillVoice(ctx context.Context, w *voiceWorker, q store.Voic
 		if err != nil {
 			return candidates, queued, err
 		}
-		for _, c := range page {
-			candidates++
-			if dryRun {
-				continue
+		candidates += len(page)
+		if !dryRun && len(page) > 0 {
+			if !w.cfg.Enabled {
+				return candidates, queued, errVoiceDisabled
 			}
-			job := store.VoiceJob{ChatID: c.ChatID, MessageID: c.MessageID, Kind: c.Kind, Source: store.VoiceSourceBackfill, Priority: store.VoicePriorityBackfill}
-			outcome, err := w.enqueue(ctx, job, false)
+			jobs := make([]store.VoiceJob, 0, len(page))
+			for _, c := range page {
+				jobs = append(jobs, store.VoiceJob{ChatID: c.ChatID, MessageID: c.MessageID, Kind: c.Kind, Source: store.VoiceSourceBackfill, Priority: store.VoicePriorityBackfill})
+			}
+			outcomes, err := d.store.EnqueueVoiceBatch(ctx, jobs, false)
 			if err != nil {
 				return candidates, queued, err
 			}
-			if outcome == store.VoiceEnqueued {
-				queued++
+			w.ensureStarted()
+			w.poke()
+			for _, outcome := range outcomes {
+				if outcome == store.VoiceEnqueued {
+					queued++
+				}
 			}
 		}
 		if len(page) < q.Limit {

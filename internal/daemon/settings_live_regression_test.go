@@ -138,7 +138,7 @@ func TestLiveThrottleSettingsAffectQueuedRequests(t *testing.T) {
 		if got := set("behavior.throttle_percent", "1"); got.Applied != "live" {
 			t.Fatalf("rate update: %+v", got)
 		}
-		p, err := limiter.Acquire(context.Background(), throttle.General, "", nil)
+		p, err := limiter.Acquire(context.Background(), throttle.General, "", 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,7 @@ func TestLiveThrottleSettingsAffectQueuedRequests(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
-		if p, err = limiter.Acquire(ctx, throttle.General, "", nil); err == nil {
+		if p, err = limiter.Acquire(ctx, throttle.General, "", 1, nil); err == nil {
 			p.Release()
 			t.Fatal("overridden rate changed limiter")
 		}
@@ -159,7 +159,7 @@ func TestLiveThrottleSettingsAffectQueuedRequests(t *testing.T) {
 		}
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel2()
-		p, err = limiter.Acquire(ctx2, throttle.General, "", nil)
+		p, err = limiter.Acquire(ctx2, throttle.General, "", 1, nil)
 		if err != nil {
 			t.Fatalf("new rate did not apply: %v", err)
 		}
@@ -169,7 +169,7 @@ func TestLiveThrottleSettingsAffectQueuedRequests(t *testing.T) {
 		queuedCtx, cancelQueued := context.WithCancel(context.Background())
 		defer cancelQueued()
 		go func() {
-			p, err := limiter.Acquire(queuedCtx, throttle.General, "", nil)
+			p, err := limiter.Acquire(queuedCtx, throttle.General, "", 1, nil)
 			if err == nil {
 				p.Release()
 			}

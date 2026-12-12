@@ -58,7 +58,7 @@ func ffmpegFound(name string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
-func (e realVoiceEngine) Convert(ctx context.Context, ffmpeg, in, out string, timeout time.Duration) error {
+func (e realVoiceEngine) Convert(ctx context.Context, ffmpeg, in, out string, timeout time.Duration, maxBytes int64) error {
 	if ffmpeg == "" {
 		ffmpeg = "ffmpeg"
 	}
@@ -68,7 +68,7 @@ func (e realVoiceEngine) Convert(ctx context.Context, ffmpeg, in, out string, ti
 			ffmpeg = path
 		}
 	}
-	return exec.Convert(ctx, ffmpeg, in, out, timeout)
+	return exec.Convert(ctx, ffmpeg, in, out, timeout, maxBytes)
 }
 
 func (e realVoiceEngine) Transcribe(ctx context.Context, wav string, threads int, timeout time.Duration) ([]VoiceSegment, error) {
