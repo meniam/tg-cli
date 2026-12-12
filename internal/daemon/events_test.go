@@ -677,3 +677,16 @@ func TestReplayAfterAgePruneKeepsMiddleEvent(t *testing.T) {
 		t.Fatalf("events=%+v err=%v", plan.Events, err)
 	}
 }
+
+func TestSplitDeleteWithoutDedupKeyDoesNotDeduplicate(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "one"), testMessage(10, 2, "two"), testMessage(11, 1, "three"), testMessage(12, 2, "four")})
+	for _, ids := range [][]int{{9, 10}, {11, 12}} {
+		d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: ids}, ""))
+	}
+	page, err := db.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 4 {
+		t.Fatalf("events=%+v err=%v", page, err)
+	}
+}
