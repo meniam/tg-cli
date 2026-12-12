@@ -58,6 +58,9 @@ func MoveLegacyDatabase(p Paths) (moved bool, err error) {
 }
 
 func moveLegacyDatabase(p Paths, busyTimeout time.Duration) (moved bool, err error) {
+	if sameFilePath(p.LegacyDatabase, p.Database) {
+		return false, nil
+	}
 	if err := removeMoveTemps(p); err != nil {
 		return false, err
 	}
@@ -303,10 +306,28 @@ func removeEmptyJournals(path string) error {
 	return nil
 }
 
+// sameFilePath identifies paths that name the same database, including aliases.
+func sameFilePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	resolvedA, errA := filepath.EvalSymlinks(a)
+	resolvedB, errB := filepath.EvalSymlinks(b)
+	if errA == nil && errB == nil && resolvedA == resolvedB {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
 // commitMove puts the verified copy in place and removes the old database with
 // its empty journal files. temp may already be the new database, which is the
 // case of a move that stopped after the rename.
 func commitMove(p Paths, temp string) error {
+	if sameFilePath(p.LegacyDatabase, p.Database) {
+		return nil
+	}
 	if filepath.Clean(temp) != filepath.Clean(p.Database) {
 		if err := os.Rename(temp, p.Database); err != nil {
 			removeFile(temp)
