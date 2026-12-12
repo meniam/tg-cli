@@ -49,3 +49,12 @@ func TestChatLimitOffAndList(t *testing.T) {
 		t.Fatalf("list: %+v", r)
 	}
 }
+
+func TestLimitConfirmationKeepsCounts(t *testing.T) {
+	r := runVoiceCLI(t, []string{"chat", "limit", "set", "@alice", "50000"}, nil, func(string, json.RawMessage) (any, error) {
+		return nil, &rpc.Error{Code: rpc.CodeInvalidParams, Message: "repeat with --yes", Data: map[string]any{"reason": "confirm_required", "saved": 61000, "will_delete": 13500}}
+	})
+	if r.code != exitcode.Usage || !strings.Contains(r.stdout, `"saved":61000`) || !strings.Contains(r.stdout, `"will_delete":13500`) {
+		t.Fatalf("response: %+v", r)
+	}
+}
