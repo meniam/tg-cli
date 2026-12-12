@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tg-cli/internal/access"
 	"tg-cli/internal/embed"
 	"tg-cli/internal/redact"
 	"tg-cli/internal/rpc"
@@ -314,6 +315,7 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 	if err != nil {
 		return x.failure(ctx, "model info", err)
 	}
+	policy = d.policy()
 	filter := chatFilter(policy)
 	x.mu.Lock()
 	full := !x.completed || x.allDirty || !reflect.DeepEqual(filter, x.lastFilter) || info.Name != x.lastModel.Name || info.Digest != x.lastModel.Digest
@@ -334,6 +336,9 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 			}
 		} else {
 			x.completed = true
+			if !reflect.DeepEqual(chatFilter(d.policy()), filter) {
+				x.allDirty = true
+			}
 			x.lastFilter = filter
 			x.lastModel = info
 		}
@@ -368,10 +373,16 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
 		var msgs []store.FragmentMessage
-		if policy.Allowed(id) {
+		if d.policy().Allowed(id) {
 			var cursor store.FragmentCursor
 			for {
-				page, next, err := d.store.MessagesForFragmentsChat(ctx, filter, id, cursor, fragmentPageSize)
+				var current access.Policy
+				release, lockErr := d.lockAccess(func(p access.Policy) error { current = p; return readCheck(id)(p) })
+				if lockErr != nil {
+					break
+				}
+				page, next, err := d.store.MessagesForFragmentsChat(ctx, chatFilter(current), id, cursor, fragmentPageSize)
+				release()
 				if err != nil {
 					return x.failure(ctx, "read messages", err)
 				}
@@ -491,7 +502,17 @@ func (x *semanticIndexer) embedAll(ctx context.Context, jobs []embedJob, text fu
 		if ctx.Err() != nil {
 			return outcome{state: rpc.SemanticIndexIdle, reason: semanticCancelled}
 		}
-		chunk := jobs[from:min(from+batch, len(jobs))]
+		candidates := jobs[from:min(from+batch, len(jobs))]
+		policy := d.policy()
+		chunk := make([]embedJob, 0, len(candidates))
+		for _, job := range candidates {
+			if policy.Allowed(job.frag.span.ChatID) {
+				chunk = append(chunk, job)
+			}
+		}
+		if len(chunk) == 0 {
+			continue
+		}
 		texts := make([]string, len(chunk))
 		for i, j := range chunk {
 			texts[i] = text(j.frag.span)
@@ -504,7 +525,10 @@ func (x *semanticIndexer) embedAll(ctx context.Context, jobs []embedJob, text fu
 			return outcome{state: rpc.SemanticIndexError, reason: "embed: the embedder returned a wrong number of vectors"}
 		}
 		// A chat closed while the batch was embedding must not get a vector.
-		policy := d.policy()
+		release, lockErr := d.lockAccess(func(current access.Policy) error { policy = current; return nil })
+		if lockErr != nil {
+			return x.failure(ctx, "check access", lockErr)
+		}
 		put := make([]vectors.Fragment, 0, len(chunk))
 		fresh := 0
 		for i, j := range chunk {
@@ -524,7 +548,9 @@ func (x *semanticIndexer) embedAll(ctx context.Context, jobs []embedJob, text fu
 				fresh++
 			}
 		}
-		if err := d.vectors.Put(ctx, put); err != nil {
+		err = d.vectors.Put(ctx, put)
+		release()
+		if err != nil {
 			return x.failure(ctx, "store vectors", err)
 		}
 		x.update(func(s *rpc.SemanticIndexStatus) { s.Embedded += len(put); s.Indexed += fresh })
