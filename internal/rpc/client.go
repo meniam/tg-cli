@@ -205,6 +205,9 @@ func (c *Client) write(ctx context.Context, req Request) error {
 		close(finished)
 	})
 	err := c.w.write(req)
+	if err != nil {
+		_ = c.Close()
+	}
 	if !stop() {
 		<-finished
 	}
@@ -255,6 +258,9 @@ func (c *Client) SubscribeWithStart(ctx context.Context, params SubscribeParams,
 		started(result)
 	}
 	cursor := result.Cursor
+	if params.After != "" {
+		cursor = params.After
+	}
 	deliver := func(event Event) error {
 		if event.Type == EventLagged {
 			return &LaggedError{Cursor: event.ID}
@@ -262,7 +268,9 @@ func (c *Client) SubscribeWithStart(ctx context.Context, params SubscribeParams,
 		if err := handle(event); err != nil {
 			return err
 		}
-		cursor = event.ID
+		if event.ID != "" {
+			cursor = event.ID
+		}
 		return nil
 	}
 	for {

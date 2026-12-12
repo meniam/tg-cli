@@ -72,4 +72,5 @@ type ContextMessage struct {
 type ContextResult struct {
 	Messages   []ContextMessage `json:"messages"`
 	NextCursor string           `json:"next_cursor,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
 }

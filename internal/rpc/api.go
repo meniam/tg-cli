@@ -432,6 +432,7 @@ type HistoryQuery struct {
 type MessagesResult struct {
 	Messages   []Message `json:"messages"`
 	NextCursor string    `json:"next_cursor,omitempty"`
+	Truncated  bool      `json:"-"`
 }
 
 // HistoryPage is one raw Telegram history response for background sync.

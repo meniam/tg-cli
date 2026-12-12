@@ -43,7 +43,6 @@ func (d *daemon) registerMessageExtras() {
 	d.handle(rpc.MethodStickerSearch, d.stickerSearch)
 	d.handle(rpc.MethodStickerInstalled, d.stickerInstalled)
 	d.handle(rpc.MethodMessageSendSticker, d.messageSendSticker)
-	d.srv.SetMethodTimeout(rpc.MethodMessageEditMedia, 600*time.Second)
 }
 func (d *daemon) stickerSearch(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p rpc.StickerSearchParams

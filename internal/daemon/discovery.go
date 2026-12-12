@@ -133,7 +133,10 @@ func (d *daemon) messageContext(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	result.Messages = d.visibleMessages(result.Messages)
 	d.saveMessages(ctx, rpc.MethodMessageContext, result.Messages)
-	return result, nil
+	return struct {
+		rpc.MessagesResult
+		Truncated bool `json:"truncated,omitempty"`
+	}{result, result.Truncated}, nil
 }
 func (d *daemon) localContext(ctx context.Context, p rpc.ContextParams) (any, error) {
 	id, _, err := d.localChatID(ctx, p.Chat)

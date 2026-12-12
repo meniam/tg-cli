@@ -163,6 +163,8 @@ tg message pinned @release_team --limit 5
 
 ### tg message search
 
+Telegram search pages fit a 768 KiB response budget; use `next_cursor` to continue a shortened page.
+
 Searches the messages of one chat, or across Telegram with `--public`.
 
 ```text
@@ -217,7 +219,7 @@ With `--public`:
 
 ### tg message context
 
-Reads the messages around one message.
+Reads the messages around one message. If the Telegram result exceeds the response budget, the target remains and `truncated: true` indicates that outer messages were removed.
 
 ```text
 tg message context <chat> <id> | context <message-link> [flags]
@@ -398,6 +400,8 @@ tg message export --local --after 4102 -- -1001234567890
 
 ### tg message export-month
 
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
+
 Writes one completed UTC calendar month of locally saved messages to an archive
 inside an owner-approved `downloads` root.
 
@@ -474,6 +478,8 @@ count, duplicate chat, or output outside `downloads`; 3 no Daemon; 4 unknown or 
 **Verification.** See [FEATURES.md](../../FEATURES.md), item 13.4.
 
 ### tg message export-verify
+
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
 
 Checks a monthly archive without contacting Telegram.
 
@@ -687,6 +693,8 @@ The result contains `chat_id`, `to_lang`, and `items`. Every item has the input 
 Telegram input errors for an id, an empty message, overly long text, or an unsupported target language are exit code 2. `TRANSLATIONS_DISABLED` is exit code 5 with `error.reason: "translations_disabled"`. Temporary translation failures and quotas are exit code 5 with `error.reason: "translation_unavailable"`; retry later rather than in a tight loop. A Premium refusal is exit code 5 with `error.reason: "premium_required"`. If Telegram returns a different number of translations than ids, the command returns exit code 5 and does not associate partial results with ids.
 
 ### tg message download
+
+The Daemon deadline is 600 seconds; the CLI waits up to 630 seconds.
 
 Download media to a directory explicitly allowed by the owner in `access.downloads`. `--output` must be an existing absolute directory. At most 20 messages, 100 MiB per file and 500 MiB per call are allowed. Protected content is refused. Existing files are not overwritten. `--dry-run` checks metadata without writing. A partial success exits with code 1 and retains `partial` and `errors` with `--fields`; JSONL ends with a separate line containing those fields.
 
