@@ -30,6 +30,8 @@ const (
 	semanticDefaultInterval = 10 * time.Minute
 	// semanticReasonLimit bounds the reason shown in the status.
 	semanticReasonLimit = 200
+	// fragmentPageSize bounds each database read; the chunker holds one chat.
+	fragmentPageSize = 5000
 
 	semanticCancelled = "cancelled"
 )
@@ -340,23 +342,21 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 		s.Model, s.ModelDigest = info.Name, info.Digest
 		s.CoverageMeasured = true
 	})
-	var all []store.FragmentMessage
 	if full {
-		// Temporary adapter until the paginated source from D13 is merged.
-		all, err = d.store.MessagesForFragments(ctx, filter)
+		chats, err := d.store.FragmentChats(ctx, filter)
 		if err != nil {
-			return x.failure(ctx, "read messages", err)
+			return x.failure(ctx, "list message chats", err)
 		}
-		stored, e := d.vectors.List(ctx)
+		storedChats, e := d.vectors.ChatIDs(ctx)
 		if e != nil {
-			return x.failure(ctx, "list vectors", e)
+			return x.failure(ctx, "list vector chats", e)
 		}
 		dirty = make(map[int64]struct{})
-		for _, m := range all {
-			dirty[m.ChatID] = struct{}{}
+		for _, chat := range chats {
+			dirty[chat] = struct{}{}
 		}
-		for _, m := range stored {
-			dirty[m.ChatID] = struct{}{}
+		for _, chat := range storedChats {
+			dirty[chat] = struct{}{}
 		}
 		x.chatCounts = make(map[int64]semanticChatCount)
 		x.update(func(s *rpc.SemanticIndexStatus) { s.Total, s.Indexed = 0, 0 })
@@ -366,22 +366,20 @@ func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	pos := 0
 	for _, id := range ids {
 		var msgs []store.FragmentMessage
-		if full {
-			for pos < len(all) && all[pos].ChatID < id {
-				pos++
-			}
-			start := pos
-			for pos < len(all) && all[pos].ChatID == id {
-				pos++
-			}
-			msgs = all[start:pos]
-		} else if policy.Allowed(id) {
-			msgs, err = d.store.MessagesForFragments(ctx, store.ChatFilter{Allow: []int64{id}})
-			if err != nil {
-				return x.failure(ctx, "read messages", err)
+		if policy.Allowed(id) {
+			var cursor store.FragmentCursor
+			for {
+				page, next, err := d.store.MessagesForFragmentsChat(ctx, filter, id, cursor, fragmentPageSize)
+				if err != nil {
+					return x.failure(ctx, "read messages", err)
+				}
+				msgs = append(msgs, page...)
+				if len(page) < fragmentPageSize {
+					break
+				}
+				cursor = next
 			}
 		}
 		frags, text := fragmentsOf(msgs)

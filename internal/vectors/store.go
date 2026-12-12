@@ -539,6 +539,27 @@ func (s *Store) List(ctx context.Context) ([]FragmentMeta, error) {
 	return s.list(ctx, "", nil)
 }
 
+// ChatIDs returns the chats with stored fragments, in ascending order.
+func (s *Store) ChatIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT DISTINCT chat_id FROM fragments ORDER BY chat_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list fragment chats: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan fragment chat: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list fragment chats: %w", err)
+	}
+	return ids, nil
+}
+
 // ListChat returns the metadata of one chat, ordered by fragment key.
 func (s *Store) ListChat(ctx context.Context, chatID int64) ([]FragmentMeta, error) {
 	return s.list(ctx, " WHERE chat_id = ?", []any{chatID})

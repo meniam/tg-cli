@@ -710,13 +710,16 @@ func TestCleanPassReadsNothing(t *testing.T) {
 
 func TestPerChatPassMatchesFullPass(t *testing.T) {
 	f := newSemanticFixture(t)
+	f.x.cfg.Batch = 1000
 	ctx := context.Background()
 	if err := f.db.UpsertChats(ctx, []store.Chat{{ID: 3, Type: "group"}, {ID: 4, Type: "group"}, {ID: 5, Type: "group"}}); err != nil {
 		t.Fatal(err)
 	}
-	for id := int64(1); id <= 5; id++ {
+	for id := int64(1); id < 5; id++ {
 		f.seed(id, 1, semanticT0.Add(-time.Hour), 3)
 	}
+	// The fifth chat crosses the 5,000-message page boundary.
+	f.seed(5, 1, semanticT0.Add(-100*time.Hour), 5005)
 	f.run()
 	if _, err := f.db.MarkMessagesDeleted(ctx, 3, []int{1, 2}); err != nil {
 		t.Fatal(err)

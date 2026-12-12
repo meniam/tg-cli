@@ -743,3 +743,15 @@ func TestSearchAfterDeletingLastVectorAllowsNewDimension(t *testing.T) {
 		t.Fatalf("hits = %v, err = %v", hits, err)
 	}
 }
+
+func TestChatIDsIncludesEachIndexedChatOnce(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if err := s.Put(ctx, []Fragment{frag(3, 1, []float32{1, 0}), frag(1, 1, []float32{1, 0}), frag(1, 2, []float32{1, 0})}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ChatIDs(ctx)
+	if err != nil || fmt.Sprint(got) != "[1 3]" {
+		t.Fatalf("chat IDs = %v, err = %v", got, err)
+	}
+}
