@@ -612,3 +612,51 @@ func TestSubscribeAfterReplacementUsesCurrentClient(t *testing.T) {
 		t.Fatal("replay retained client lease")
 	}
 }
+
+func TestReplayHidesDeleteOfClosedChat(t *testing.T) {
+	d, _, _, path := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "old")})
+	d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: []int{9}}, "delete"))
+	page, err := d.store.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 1 || page[0].ChatID == nil || *page[0].ChatID != 1 {
+		t.Fatalf("stored event: %+v, %v", page, err)
+	}
+	writeAccess(t, path, `{"block":[1]}`)
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "0.0.0.0"})
+	if err != nil || len(plan.Events) != 0 {
+		t.Fatalf("replay: %+v, %v", plan, err)
+	}
+}
+
+func TestReplayHidesOldNullChatDelete(t *testing.T) {
+	d, _, db, path := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "old")})
+	raw, _ := json.Marshal(rpc.MessageDeleteData{IDs: []int{9}})
+	if _, _, err := db.AddEvent(ctx, store.Event{Type: rpc.EventMessageDelete, CreatedAt: time.Now(), Payload: raw, DedupKey: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	writeAccess(t, path, `{"block":[1]}`)
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "0.0.0.0"})
+	if err != nil || len(plan.Events) != 0 {
+		t.Fatalf("replay: %+v, %v", plan, err)
+	}
+}
+
+func TestDeleteOfTwoChatsSplits(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	d.saveMessages(ctx, "test", []rpc.Message{testMessage(9, 1, "one"), testMessage(10, 2, "two")})
+	d.handleEvent(testEvent(t, rpc.EventMessageDelete, nil, rpc.MessageDeleteData{IDs: []int{9, 10}}, "delete"))
+	page, err := db.EventsAfter(ctx, 0, store.EventFilter{}, 10)
+	if err != nil || len(page) != 2 {
+		t.Fatalf("events: %+v, %v", page, err)
+	}
+	for _, e := range page {
+		var data rpc.MessageDeleteData
+		if err := json.Unmarshal(e.Payload, &data); err != nil || e.ChatID == nil || len(data.IDs) != 1 {
+			t.Fatalf("event: %+v %+v %v", e, data, err)
+		}
+	}
+}
