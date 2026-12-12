@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -552,22 +553,30 @@ func mergeMessage(old, incoming Message, exists bool, now int64) Message {
 
 // UpsertMessages stores a batch, preserving old text when it changes.
 func (db *DB) UpsertMessages(ctx context.Context, messages []Message) error {
+	_, err := db.UpsertMessagesTracked(ctx, messages)
+	return err
+}
+
+// UpsertMessagesTracked returns the earliest affected fragment date per chat,
+// only after commit. A moved message invalidates both its old and new position.
+func (db *DB) UpsertMessagesTracked(ctx context.Context, messages []Message) (map[int64]int64, error) {
+	changed := make(map[int64]int64)
 	last, err := messageLastIndexes(messages, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, err := db.write.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin message upsert: %w", err)
+		return nil, fmt.Errorf("begin message upsert: %w", err)
 	}
 	defer tx.Rollback()
-	if err := upsertMessagesTx(ctx, tx, messages, last, db.now().Unix()); err != nil {
-		return err
+	if err := upsertMessagesTx(ctx, tx, messages, last, db.now().Unix(), changed, 0); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit messages: %w", err)
+		return nil, fmt.Errorf("commit messages: %w", err)
 	}
-	return nil
+	return changed, nil
 }
 
 func messageLastIndexes(messages []Message, strict bool) (map[[2]int64]int, error) {
@@ -583,64 +592,142 @@ func messageLastIndexes(messages []Message, strict bool) (map[[2]int64]int, erro
 	return last, nil
 }
 
-func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64, requestedAt ...int64) error {
-	const insertNew = `INSERT INTO messages (` + messageColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO NOTHING`
-	newStmt, err := tx.PrepareContext(ctx, insertNew)
+func sameOptional[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
+
+func sameFragmentInput(a, b Message) bool {
+	return a.Date == b.Date && a.Text == b.Text && a.DeletedAt == nil && sameOptional(a.ReplyTo, b.ReplyTo) &&
+		sameOptional(a.TopicID, b.TopicID) && sameOptional(a.Service, b.Service) && sameOptional(a.MediaType, b.MediaType)
+}
+
+func sameMessageFields(a, b Message) bool {
+	return a.SearchText == b.SearchText && bytes.Equal(a.Raw, b.Raw) && sameOptional(a.SenderID, b.SenderID) &&
+		sameOptional(a.SenderName, b.SenderName) && sameOptional(a.SenderDeleted, b.SenderDeleted) &&
+		sameOptional(a.Out, b.Out) && sameOptional(a.EditedAt, b.EditedAt) && sameOptional(a.Pinned, b.Pinned)
+}
+
+func messageKeys(batch []Message) (string, []any) {
+	args := make([]any, 0, len(batch)*2)
+	for _, m := range batch {
+		args = append(args, m.ChatID, m.ID)
+	}
+	return messageKeyList(len(batch)), args
+}
+
+func messageKeyList(n int) string {
+	return strings.TrimSuffix(strings.Repeat("(?,?),", n), ",")
+}
+
+func existingMessages(ctx context.Context, tx *sql.Tx, batch []Message) (map[[2]int64]Message, error) {
+	keys, args := messageKeys(batch)
+	rows, err := tx.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE (chat_id,id) IN (VALUES `+keys+`)`, args...)
 	if err != nil {
-		return fmt.Errorf("prepare message insert: %w", err)
+		return nil, err
 	}
-	defer newStmt.Close()
-	const insert = `INSERT INTO messages (` + messageColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO UPDATE SET date=excluded.date,sender_id=excluded.sender_id,sender_name=excluded.sender_name,sender_deleted=excluded.sender_deleted,text=excluded.text,out=excluded.out,reply_to=excluded.reply_to,topic_id=excluded.topic_id,media_type=excluded.media_type,edited_at=excluded.edited_at,pinned=excluded.pinned,service=excluded.service,raw=excluded.raw,deleted_at=NULL,last_seen_at=excluded.last_seen_at`
-	for i, incoming := range messages {
-		if last[[2]int64{incoming.ChatID, int64(incoming.ID)}] != i {
-			continue
-		}
-		fresh := mergeMessage(Message{}, incoming, false, now)
-		if err := applyTranscript(ctx, tx, &fresh); err != nil {
-			return err
-		}
-		result, err := newStmt.ExecContext(ctx, fresh.ChatID, fresh.ID, fresh.Date, fresh.SenderID, fresh.SenderName, boolInt(fresh.SenderDeleted), fresh.Text, boolInt(fresh.Out), fresh.ReplyTo, fresh.TopicID, fresh.MediaType, fresh.EditedAt, boolInt(fresh.Pinned), fresh.Service, string(fresh.Raw), fresh.SearchText, nil, fresh.FirstSeenAt, fresh.LastSeenAt)
+	defer rows.Close()
+	found := make(map[[2]int64]Message)
+	for rows.Next() {
+		m, err := scanMessage(rows)
 		if err != nil {
-			return fmt.Errorf("insert message %d/%d: %w", incoming.ChatID, incoming.ID, err)
+			return nil, err
 		}
-		inserted, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("check message insert %d/%d: %w", incoming.ChatID, incoming.ID, err)
-		}
-		if inserted == 1 {
-			continue
-		}
-		old, err := scanMessage(tx.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE chat_id=? AND id=?`, incoming.ChatID, incoming.ID))
-		if err != nil {
-			return fmt.Errorf("read message %d/%d: %w", incoming.ChatID, incoming.ID, err)
-		}
-		if len(requestedAt) > 0 && requestedAt[0] > 0 && old.DeletedAt != nil && *old.DeletedAt >= requestedAt[0] {
-			continue
-		}
-		if old.Text != incoming.Text {
-			var version int
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM message_versions WHERE chat_id=? AND message_id=?`, incoming.ChatID, incoming.ID).Scan(&version); err != nil {
-				return fmt.Errorf("read message version %d/%d: %w", incoming.ChatID, incoming.ID, err)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO message_versions(chat_id,message_id,version,text,edited_at,raw,saved_at) VALUES(?,?,?,?,?,?,?)`, incoming.ChatID, incoming.ID, version, old.Text, old.EditedAt, jsonArg(old.Raw), now); err != nil {
-				return fmt.Errorf("save message version %d/%d: %w", incoming.ChatID, incoming.ID, err)
+		found[[2]int64{m.ChatID, int64(m.ID)}] = m
+	}
+	return found, rows.Err()
+}
+
+func upsertMessagesTx(ctx context.Context, tx *sql.Tx, messages []Message, last map[[2]int64]int, now int64, changed map[int64]int64, requestedAt int64) error {
+	const freshInsert = `INSERT INTO messages (` + messageColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	const insert = freshInsert + ` ON CONFLICT(chat_id,id) DO UPDATE SET date=excluded.date,sender_id=excluded.sender_id,sender_name=excluded.sender_name,sender_deleted=excluded.sender_deleted,text=excluded.text,out=excluded.out,reply_to=excluded.reply_to,topic_id=excluded.topic_id,media_type=excluded.media_type,edited_at=excluded.edited_at,pinned=excluded.pinned,service=excluded.service,raw=excluded.raw,deleted_at=NULL,last_seen_at=excluded.last_seen_at`
+
+	var stmts [3]*sql.Stmt
+	defer func() {
+		for _, stmt := range stmts {
+			if stmt != nil {
+				stmt.Close()
 			}
 		}
-		m := mergeMessage(old, incoming, true, now)
-		if err := applyTranscript(ctx, tx, &m); err != nil {
-			return err
-		}
-		query := insert
-		if m.SearchText != old.SearchText {
-			query += `,search_text=excluded.search_text`
-		}
-		_, err = tx.ExecContext(ctx, query, m.ChatID, m.ID, m.Date, m.SenderID, m.SenderName, boolInt(m.SenderDeleted), m.Text, boolInt(m.Out), m.ReplyTo, m.TopicID, m.MediaType, m.EditedAt, boolInt(m.Pinned), m.Service, string(m.Raw), m.SearchText, nil, m.FirstSeenAt, m.LastSeenAt)
+	}()
+	// Limit the number of SQL parameters and old raw payloads held at once.
+	const batchSize = 250
+	for start := 0; start < len(messages); start += batchSize {
+		batch := messages[start:min(start+batchSize, len(messages))]
+		existing, err := existingMessages(ctx, tx, batch)
 		if err != nil {
-			return fmt.Errorf("upsert message %d/%d: %w", m.ChatID, m.ID, err)
+			return fmt.Errorf("read existing messages: %w", err)
 		}
-	}
-	if err := newStmt.Close(); err != nil {
-		return fmt.Errorf("close message insert: %w", err)
+		var touch []any
+		for i, incoming := range batch {
+			key := [2]int64{incoming.ChatID, int64(incoming.ID)}
+			if last[key] != start+i {
+				continue
+			}
+			old, exists := existing[key]
+			// A page requested before a deletion must not resurrect the message.
+			if requestedAt > 0 && old.DeletedAt != nil && *old.DeletedAt >= requestedAt {
+				continue
+			}
+			m := mergeMessage(old, incoming, exists, now)
+			if err := applyTranscript(ctx, tx, &m); err != nil {
+				return err
+			}
+			sameInput := exists && sameFragmentInput(old, m)
+			if sameInput && sameMessageFields(old, m) {
+				if old.LastSeenAt == now {
+					continue
+				}
+				if len(touch) == 0 {
+					touch = make([]any, 1, 1+2*len(batch))
+					touch[0] = now
+				}
+				touch = append(touch, m.ChatID, m.ID)
+				continue
+			}
+			if !sameInput && changed != nil {
+				date := m.Date
+				if exists {
+					date = min(date, old.Date)
+				}
+				if prev, ok := changed[m.ChatID]; !ok || date < prev {
+					changed[m.ChatID] = date
+				}
+			}
+			if exists && old.Text != incoming.Text {
+				var version int
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM message_versions WHERE chat_id=? AND message_id=?`, incoming.ChatID, incoming.ID).Scan(&version); err != nil {
+					return fmt.Errorf("read message version %d/%d: %w", incoming.ChatID, incoming.ID, err)
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO message_versions(chat_id,message_id,version,text,edited_at,raw,saved_at) VALUES(?,?,?,?,?,?,?)`, incoming.ChatID, incoming.ID, version, old.Text, old.EditedAt, jsonArg(old.Raw), now); err != nil {
+					return fmt.Errorf("save message version %d/%d: %w", incoming.ChatID, incoming.ID, err)
+				}
+			}
+
+			idx := 0
+			query := insert
+			if !exists {
+				idx = 2
+				query = freshInsert
+			} else if m.SearchText != old.SearchText {
+				idx = 1
+				query += ",search_text=excluded.search_text"
+			}
+			if stmts[idx] == nil {
+				stmts[idx], err = tx.PrepareContext(ctx, query)
+				if err != nil {
+					return fmt.Errorf("prepare message upsert: %w", err)
+				}
+			}
+			_, err = stmts[idx].ExecContext(ctx, m.ChatID, m.ID, m.Date, m.SenderID, m.SenderName, boolInt(m.SenderDeleted), m.Text, boolInt(m.Out), m.ReplyTo, m.TopicID, m.MediaType, m.EditedAt, boolInt(m.Pinned), m.Service, string(m.Raw), m.SearchText, nil, m.FirstSeenAt, m.LastSeenAt)
+			if err != nil {
+				return fmt.Errorf("upsert message %d/%d: %w", m.ChatID, m.ID, err)
+			}
+		}
+
+		if len(touch) > 0 {
+			keys := messageKeyList((len(touch) - 1) / 2)
+			if _, err := tx.ExecContext(ctx, `UPDATE messages SET last_seen_at=? WHERE (chat_id,id) IN (VALUES `+keys+`)`, touch...); err != nil {
+				return fmt.Errorf("touch messages: %w", err)
+			}
+		}
 	}
 	return nil
 }

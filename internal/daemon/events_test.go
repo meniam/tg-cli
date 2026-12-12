@@ -694,3 +694,29 @@ func TestSplitDeleteWithoutDedupKeyDoesNotDeduplicate(t *testing.T) {
 		t.Fatalf("events=%+v err=%v", page, err)
 	}
 }
+
+func TestEventCursorsDoNotContactTelegram(t *testing.T) {
+	d, client, db, _ := accessTestDaemon(t)
+	offline := &stoppedReplayClient{fakeTelegram: client}
+	d.opts.Telegram = offline
+	d.account.set(client.user)
+	ctx := t.Context()
+	if err := db.SetAccountState(ctx, "updates.state.42", []byte(`{"pts":17,"qts":3,"date":45}`)); err != nil {
+		t.Fatal(err)
+	}
+	chat := int64(1)
+	for i := 1; i <= 3; i++ {
+		d.handleEvent(testEvent(t, rpc.EventReaction, &chat, rpc.ReactionData{ChatID: chat, MessageID: i}, fmt.Sprint(i)))
+	}
+	sub := d.hub.Subscribe()
+	defer sub.Close()
+	d.handleEvent(testEvent(t, rpc.EventReaction, &chat, rpc.ReactionData{ChatID: chat, MessageID: 4}, "4"))
+	live := nextEvent(t, sub)
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{Local: true, After: "0.0.0.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offline.calls != 0 || len(plan.Events) != 4 || live.ID != "4.17.3.45" || plan.Cursor != live.ID || plan.Events[0].ID != "1.17.3.45" {
+		t.Fatalf("Self calls=%d, replay=%d, cursor=%q, live=%q", offline.calls, len(plan.Events), plan.Cursor, live.ID)
+	}
+}

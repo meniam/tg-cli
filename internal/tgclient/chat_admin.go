@@ -68,7 +68,7 @@ func joinAdminChat(ctx context.Context, api *tg.Client, invite string, p peers.P
 		if channel.Raw().Megagroup {
 			resolved.Type = "supergroup"
 		}
-		result, err = api.ChannelsJoinChannel(ctx, channel.InputChannel())
+		result, err = api.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: channel.InputChannel()})
 	}
 	if tgerr.Is(err, "USER_ALREADY_PARTICIPANT") {
 		resolved.AlreadyMember = true

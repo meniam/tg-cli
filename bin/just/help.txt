@@ -21,6 +21,10 @@
     just vet                    Static analysis with go vet
     just test                   Run the tests
     just race                   Run the tests with the race detector, only on the owner's command
+    just security               Scan for known Go vulnerabilities
+    just outdated               List dependency updates
+    just bench-baseline         Save local performance measurements
+    just bench                  Check for performance regressions
     just check                  Format check, vet and tests in a row, as before a commit
 
   Maintenance

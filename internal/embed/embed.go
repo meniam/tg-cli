@@ -75,7 +75,7 @@ type ModelInfo struct {
 	// Digest is the content hash of the model, so a re-pulled model with the
 	// same name but different weights is noticed.
 	Digest string
-	// Dim is the length of the vectors.
+	// Dim is the vector length, zero when only the identity was requested.
 	Dim int
 }
 
@@ -83,8 +83,8 @@ type ModelInfo struct {
 type Embedder interface {
 	// Embed returns one vector per text, in order, all of the same length.
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
-	// Info reports the name, the digest and the vector size of the model.
-	Info(ctx context.Context) (ModelInfo, error)
+	// Identity reports the name and digest without loading model weights.
+	Identity(ctx context.Context) (ModelInfo, error)
 }
 
 // Options configures a Client.
@@ -365,12 +365,9 @@ type tagsResponse struct {
 	} `json:"models"`
 }
 
-// Info finds the model among the installed ones (GET /api/tags) for its name and
-// digest, and embeds a short text for the vector size. The probe is used rather
-// than /api/show because the size key there is named after the architecture
-// ("bert.embedding_length") and differs between models; the probe works for any
-// model and also loads it, so the first real request is fast.
-func (c *Client) Info(ctx context.Context) (ModelInfo, error) {
+// Identity reads the installed model tag. Background checks need the digest,
+// not an embedding that would extend the model's keep-alive window.
+func (c *Client) Identity(ctx context.Context) (ModelInfo, error) {
 	data, err := c.do(ctx, http.MethodGet, "/api/tags", nil)
 	if err != nil {
 		return ModelInfo{}, err
@@ -398,6 +395,15 @@ func (c *Client) Info(ctx context.Context) (ModelInfo, error) {
 	}
 	if info.Digest == "" {
 		return ModelInfo{}, fmt.Errorf("%w: the model has no digest", ErrBadResponse)
+	}
+	return info, nil
+}
+
+// Info also probes the vector size for diagnostics.
+func (c *Client) Info(ctx context.Context) (ModelInfo, error) {
+	info, err := c.Identity(ctx)
+	if err != nil {
+		return ModelInfo{}, err
 	}
 	vectors, err := c.Embed(ctx, []string{probeText})
 	if err != nil {

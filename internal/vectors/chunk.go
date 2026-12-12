@@ -66,8 +66,18 @@ func (s Span) Indexable() bool { return s.Chars >= MinIndexChars }
 // topic always closes a fragment. A message longer than MaxChars is never
 // split: it forms a fragment of its own.
 func Chunk(msgs []Msg) []Span {
+	return ResumeChunk(msgs, 0)
+}
+
+// ResumeChunk restores the final span of the previous cut. Replaying a carried
+// overlap as fresh input could apply the idle-gap rule a second time, after
+// losing the reply target that suppressed a pause in the preceding span.
+func ResumeChunk(msgs []Msg, carried int) []Span {
 	var c chunker
-	for _, m := range msgs {
+	for _, m := range msgs[:carried] {
+		c.push(m)
+	}
+	for _, m := range msgs[carried:] {
 		c.add(m)
 	}
 	c.emit()

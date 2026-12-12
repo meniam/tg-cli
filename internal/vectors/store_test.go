@@ -621,7 +621,7 @@ func TestSearchAfterPutSeesNewVectorsWithoutFullReload(t *testing.T) {
 	after := s.groups[key]
 	still := s.groups[otherKey]
 	s.mu.RUnlock()
-	if after == nil || len(after.metas) != 2 || len(before.metas) != 1 || still != unchanged {
+	if after == nil || after.count != 2 || before.count != 1 || still != unchanged {
 		t.Fatalf("cached groups were dropped or changed in place")
 	}
 	hits, err := s.Search(ctx, []float32{1, 0}, 10, searchOpts())
@@ -640,8 +640,7 @@ func (c *countingContext) Err() error { c.calls++; return c.Context.Err() }
 func TestChatFilterUsesRange(t *testing.T) {
 	g := &group{dim: 1}
 	for i := int64(0); i < 20000; i++ {
-		g.metas = append(g.metas, FragmentMeta{ChatID: i, FirstID: 1})
-		g.data = append(g.data, 1)
+		g.appendRow(FragmentMeta{ChatID: i, FirstID: 1}, []float32{1})
 	}
 	ctx := &countingContext{Context: context.Background()}
 	chat := int64(19999)
@@ -753,5 +752,107 @@ func TestChatIDsIncludesEachIndexedChatOnce(t *testing.T) {
 	got, err := s.ChatIDs(ctx)
 	if err != nil || fmt.Sprint(got) != "[1 3]" {
 		t.Fatalf("chat IDs = %v, err = %v", got, err)
+	}
+}
+
+func TestSnapshotAcrossBlockEdits(t *testing.T) {
+	s := openTemp(t)
+	ctx := t.Context()
+	var rows []Fragment
+	for i := 1; i <= blockRows*3; i++ {
+		r := frag(1, int64(2*i), []float32{0, 1})
+		r.LastID = r.FirstID
+		rows = append(rows, r)
+	}
+	target := rows[len(rows)-1].FirstID
+	rows[0].LastID = target
+	rows[len(rows)-1].Vec = []float32{1, 0}
+	if err := s.Put(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() Snapshot {
+		v, err := s.Snapshot(ctx, testModel, testDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before := snapshot()
+	m, ok := before.Locate(1, 0, target)
+	if !ok || m.FirstID != 2 {
+		t.Fatalf("earliest overlapping span: %+v", m)
+	}
+	m.TopicID = 9
+	if err := s.UpdateMetadata(ctx, []FragmentMeta{m}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, []Fragment{frag(1, 3, []float32{0, 1}), frag(2, 1, []float32{1, 0})}); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshot()
+	if got, ok := after.Locate(1, 0, target); !ok || got.FirstID != target {
+		t.Fatalf("topic mismatch: %+v", got)
+	}
+	if got, ok := after.Locate(1, 9, target); !ok || got != m {
+		t.Fatalf("stale metadata: %+v", got)
+	}
+	chat := int64(1)
+	hits, err := after.Search(ctx, []float32{1, 0}, 1, &chat, nil)
+	if err != nil || len(hits) != 1 || hits[0].Key.FirstID != target {
+		t.Fatalf("last block: %v, %v", hits, err)
+	}
+	if err := s.DeleteKeys(ctx, []Key{m.Key(), {ChatID: 1, FirstID: target}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snapshot().Locate(1, 0, target); ok {
+		t.Fatal("deleted span remains")
+	}
+	if got, ok := before.Locate(1, 0, target); !ok || got.TopicID != 0 || got.FirstID != 2 {
+		t.Fatal("writer changed an earlier snapshot")
+	}
+}
+
+func TestIdleCacheReleasePreservesReadersAndReloadsChanges(t *testing.T) {
+	s := openTemp(t)
+	now := time.Unix(100, 0)
+	s.now = func() time.Time { return now }
+	ctx := t.Context()
+	put := func(id int64) {
+		t.Helper()
+		if err := s.Put(ctx, []Fragment{frag(1, id, []float32{1, 0})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() Snapshot {
+		t.Helper()
+		v, err := s.Snapshot(ctx, testModel, testDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	put(1)
+	reader := load()
+	now = now.Add(9 * time.Minute)
+	load()
+	now = now.Add(2 * time.Minute)
+	s.ReleaseIdle(10 * time.Minute)
+	if len(s.groups) != 1 {
+		t.Fatal("recent query did not refresh the idle deadline")
+	}
+	now = now.Add(9 * time.Minute)
+	put(10)
+	s.ReleaseIdle(10 * time.Minute)
+	if len(s.groups) != 0 || len(s.lastRead) != 0 {
+		t.Fatal("background write kept an idle group alive")
+	}
+	if _, ok := reader.Locate(1, 0, 1); !ok {
+		t.Fatal("released an in-flight snapshot")
+	}
+	if _, ok := reader.Locate(1, 0, 10); ok {
+		t.Fatal("background write changed an in-flight snapshot")
+	}
+	if _, ok := load().Locate(1, 0, 10); !ok {
+		t.Fatal("reloaded index lost a committed vector")
 	}
 }

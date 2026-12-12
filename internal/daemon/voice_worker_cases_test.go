@@ -927,3 +927,27 @@ func TestManualJobResumesAfterOffline(t *testing.T) {
 	f.clock.AdvanceTo(voiceT0.Add(voiceIdleInterval))
 	f.awaitState(1001, 7, store.VoiceStateDone)
 }
+
+func TestEmptyVoiceQueueSleepsUntilEnqueue(t *testing.T) {
+	f := newVoiceFixture(t, voiceTestConfig())
+	if sleep, again := f.w.pass(f.root); sleep != 0 || again {
+		t.Fatalf("empty queue will poll: sleep=%s again=%v", sleep, again)
+	}
+	f.w.recover(f.root)
+	f.seed(1, 7, store.VoiceKindVoice, 2048, 12)
+	// Enqueue between the empty check and idle. The notification must survive.
+	f.holdWorker()
+	if _, err := f.w.enqueue(f.root, store.VoiceJob{ChatID: 1, MessageID: 7, Kind: store.VoiceKindVoice, Source: store.VoiceSourceManual, Priority: store.VoicePriorityManual}, false); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.root, time.Second)
+	defer cancel()
+	f.w.idle(ctx, 0)
+	if ctx.Err() != nil {
+		t.Fatal("lost the enqueue notification")
+	}
+	f.drain()
+	if j := f.job(1, 7); j.State != store.VoiceStateDone {
+		t.Fatalf("job state=%s", j.State)
+	}
+}

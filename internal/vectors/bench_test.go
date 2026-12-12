@@ -154,8 +154,8 @@ func BenchmarkLoad(b *testing.B) {
 				b.StopTimer()
 				runtime.ReadMemStats(&after)
 				heap = after.HeapAlloc - before.HeapAlloc
-				if len(g.metas) != n {
-					b.Fatalf("loaded %d rows, want %d", len(g.metas), n)
+				if g.count != n {
+					b.Fatalf("loaded %d rows, want %d", g.count, n)
 				}
 				b.StartTimer()
 			}
@@ -183,5 +183,93 @@ func BenchmarkPut(b *testing.B) {
 		if err := s.Put(ctx, frags); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkPerfWarmPut includes publication to an already loaded search cache.
+func BenchmarkPerfWarmPut(b *testing.B) {
+	s, err := Open(benchFile(b, 100000))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx := b.Context()
+	rng := rand.New(rand.NewSource(22))
+	v := randVec(rng, benchDim)
+	if _, err := s.Search(ctx, v, 10, searchOpts()); err != nil {
+		b.Fatal(err)
+	}
+	batch := []Fragment{frag(1, 1, v)}
+	for b.Loop() {
+		if err := s.Put(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkConcurrentIndexSearch keeps a reader active during cache publication.
+func BenchmarkConcurrentIndexSearch(b *testing.B) {
+	s, err := Open(benchFile(b, 10000))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithCancel(b.Context())
+	v := randVec(rand.New(rand.NewSource(42)), benchDim)
+	batch := []Fragment{frag(1, 1, v)}
+	if _, err := s.Search(ctx, v, 10, searchOpts()); err != nil {
+		cancel()
+		b.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := s.Search(ctx, v, 10, searchOpts()); err != nil && ctx.Err() == nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			b.Error(err)
+		}
+	}()
+	for b.Loop() {
+		if err := s.Put(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkIdleVectorRelease measures live Go heap, not process RSS. Timings
+// include the cold reload but exclude the two forced collections used to sample.
+func BenchmarkIdleVectorRelease(b *testing.B) {
+	for _, n := range benchSizes(b) {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			s, err := Open(benchFile(b, n))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			var released int64
+			for b.Loop() {
+				if _, err := s.Snapshot(b.Context(), testModel, testDigest); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				var hot, cold runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&hot)
+				s.ReleaseIdle(0)
+				runtime.GC()
+				runtime.ReadMemStats(&cold)
+				released += int64(hot.HeapAlloc) - int64(cold.HeapAlloc)
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(released)/float64(b.N)/(1<<20), "released-MiB/op")
+		})
 	}
 }

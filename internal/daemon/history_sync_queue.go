@@ -148,7 +148,7 @@ func (d *daemon) pickQueueChats(ctx context.Context, p rpc.HistorySyncQueueParam
 			return false, nil
 		}
 		if depth.active() {
-			count, oldest, err := d.store.MessageBounds(ctx, chat.ID)
+			count, oldest, err := d.store.MessageBounds(ctx, chat.ID, depth.Messages)
 			if err != nil {
 				return false, err
 			}
@@ -215,7 +215,7 @@ func (d *daemon) queueNamedChats(ctx context.Context, p rpc.HistorySyncQueuePara
 		case d.sync.activeJob(item.id):
 			skip, entry.Action = "active", rpc.HistorySyncActionSkippedActive
 		case depth.active():
-			count, oldest, err := d.store.MessageBounds(ctx, item.id)
+			count, oldest, err := d.store.MessageBounds(ctx, item.id, depth.Messages)
 			if err != nil {
 				return rpc.HistorySyncQueueResult{}, err
 			}

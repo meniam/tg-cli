@@ -22,41 +22,40 @@ const (
 	eventReplayPage   = 500
 )
 
-func eventCursor(id int64, pts, qts, date int) string {
-	return fmt.Sprintf("%d.%d.%d.%d", id, pts, qts, date)
+// The journal ID alone controls replay. Its informational suffix comes from
+// the local account snapshot, never a network request on the update path.
+type cursorState struct{ Pts, Qts, Date int }
+
+func (s cursorState) cursor(id int64) string {
+	return fmt.Sprintf("%d.%d.%d.%d", id, s.Pts, s.Qts, s.Date)
 }
 
-func (d *daemon) cursor(ctx context.Context, id int64) string {
-	client := d.telegram(ctx)
-	release := func() {}
-	if _, leased := ctx.Value(telegramContextKey{}).(Telegram); d.opts.NewTelegram != nil && !leased {
-		var err error
-		ctx, client, release, err = d.acquireTelegram(ctx)
-		if err != nil {
-			return eventCursor(id, 0, 0, 0)
-		}
+func (d *daemon) cursorState(ctx context.Context) cursorState {
+	d.account.mu.RLock()
+	var id int64
+	if d.account.user != nil {
+		id = d.account.user.ID
 	}
-	defer release()
-	user, err := client.Self(ctx)
-	if err != nil || user == nil {
-		return eventCursor(id, 0, 0, 0)
+	d.account.mu.RUnlock()
+	if id == 0 || d.store == nil {
+		return cursorState{}
 	}
-	raw, found, err := d.store.GetAccountState(ctx, fmt.Sprintf("updates.state.%d", user.ID))
-	if err != nil || !found {
-		return eventCursor(id, 0, 0, 0)
+	raw, found, err := d.store.GetAccountState(ctx, fmt.Sprintf("updates.state.%d", id))
+	var state cursorState
+	if err != nil || !found || json.Unmarshal(raw, &state) != nil {
+		return cursorState{}
 	}
-	var state struct {
-		Pts  int
-		Qts  int
-		Date int
-	}
-	if json.Unmarshal(raw, &state) != nil {
-		return eventCursor(id, 0, 0, 0)
-	}
-	return eventCursor(id, state.Pts, state.Qts, state.Date)
+	return state
 }
 
 func (d *daemon) handleEvent(event rpc.Event) {
+	switch event.Type {
+	case rpc.EventRead, rpc.EventTyping, rpc.EventStatus:
+		// These events are live-only. With no listeners there is no work to do.
+		if d.hub == nil || d.hub.Subscribers() == 0 {
+			return
+		}
+	}
 	d.eventMu.Lock()
 	defer d.eventMu.Unlock()
 	d.handleEventLocked(event)
@@ -178,8 +177,11 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 		d.hub.Publish(event)
 		return
 	}
-	if event.Type == rpc.EventMessageNew || event.Type == rpc.EventMessageEdit {
-		event.Data = d.withSenderName(ctx, event.Data)
+	var message rpc.Message
+	isMessage := event.Type == rpc.EventMessageNew || event.Type == rpc.EventMessageEdit
+	decoded := isMessage && json.Unmarshal(event.Data, &message) == nil
+	if decoded {
+		event.Data = d.withSenderName(ctx, event.Data, &message)
 	}
 	when, err := time.Parse(time.RFC3339, event.Time)
 	if err != nil {
@@ -206,8 +208,7 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 	}
 	switch event.Type {
 	case rpc.EventMessageNew, rpc.EventMessageEdit:
-		var message rpc.Message
-		if json.Unmarshal(event.Data, &message) == nil {
+		if decoded {
 			var update struct {
 				Message json.RawMessage `json:"message"`
 			}
@@ -253,10 +254,10 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 			}
 		}
 	}
-	if !inserted {
+	if !inserted || d.hub == nil || d.hub.Subscribers() == 0 {
 		return
 	}
-	event.ID = d.cursor(ctx, id)
+	event.ID = d.cursorState(ctx).cursor(id)
 	d.hub.Publish(event)
 }
 
@@ -265,9 +266,8 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 // the author's id, so the event arrives without a name. The name is the one the
 // person has now, not the one at the time of the message. The payload stays
 // byte for byte the same when there is nothing to fill in.
-func (d *daemon) withSenderName(ctx context.Context, data json.RawMessage) json.RawMessage {
-	var message rpc.Message
-	if d.store == nil || json.Unmarshal(data, &message) != nil {
+func (d *daemon) withSenderName(ctx context.Context, data json.RawMessage, message *rpc.Message) json.RawMessage {
+	if d.store == nil {
 		return data
 	}
 	sender := message.Sender
@@ -381,8 +381,9 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 		return rpc.ReplayPlan{}, err
 	}
 	plan := rpc.ReplayPlan{Filter: filter}
+	state := d.cursorState(ctx)
 	if params.After == "" {
-		plan.Cursor = d.cursor(ctx, last)
+		plan.Cursor = state.cursor(last)
 		return plan, nil
 	}
 	after, err := rpc.CursorID(params.After)
@@ -448,7 +449,7 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 					return rpc.ReplayPlan{}, err
 				}
 			}
-			event := rpc.Event{ID: d.cursor(ctx, entry.ID), Type: entry.Type, ChatID: entry.ChatID, Time: entry.CreatedAt.Format(time.RFC3339), Data: entry.Payload}
+			event := rpc.Event{ID: state.cursor(entry.ID), Type: entry.Type, ChatID: entry.ChatID, Time: entry.CreatedAt.Format(time.RFC3339), Data: entry.Payload}
 			if rpc.MatchesTopic(event, params.Topic) {
 				plan.Events = append(plan.Events, event)
 				plan.Cursor = event.ID
@@ -465,7 +466,7 @@ func (d *daemon) replayEvents(ctx context.Context, params rpc.SubscribeParams) (
 	if (first > 0 && after < first-1) || (first == 0 && after < last) {
 		return rpc.ReplayPlan{}, rpc.NewError(rpc.CodeCursorExpired, "event cursor expired")
 	}
-	plan.Cursor = d.cursor(ctx, last)
+	plan.Cursor = state.cursor(last)
 	return plan, nil
 }
 

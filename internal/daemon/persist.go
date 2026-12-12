@@ -150,15 +150,14 @@ func (d *daemon) persistMessages(ctx context.Context, op string, messages []rpc.
 		d.log.Warn("messages skipped with invalid dates", "op", op, "count", skipped)
 	}
 	if len(stored) > 0 {
-		if err := d.store.UpsertMessages(ctx, stored); err != nil {
+		changed, err := d.store.UpsertMessagesTracked(ctx, stored)
+		if err != nil {
 			return err
 		}
-		chats := make(map[int64]struct{})
-		for _, message := range stored {
-			chats[message.ChatID] = struct{}{}
-		}
-		for chatID := range chats {
-			d.triggerSemanticIndex(chatID)
+		if d.semanticIndex != nil {
+			for chatID, date := range changed {
+				d.semanticIndex.triggerSince(date, chatID)
+			}
 		}
 	}
 	if len(people) > 0 {

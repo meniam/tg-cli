@@ -115,7 +115,7 @@ func (db *DB) SaveHistoryPage(ctx context.Context, chatID int64, messages []Mess
 	}
 	now := db.now().Unix()
 	if len(messages) > 0 {
-		if err := upsertMessagesTx(ctx, tx, messages, last, now, gapPass.RequestedAt); err != nil {
+		if err := upsertMessagesTx(ctx, tx, messages, last, now, nil, gapPass.RequestedAt); err != nil {
 			return SyncProgress{}, err
 		}
 	}
@@ -198,31 +198,21 @@ func (db *DB) ResetSyncState(ctx context.Context, chatID int64) error {
 	return nil
 }
 
-// MessageBounds returns how many messages of a chat are saved and the Unix time
-// of the oldest one. A deleted message does not count. A chat without saved
-// messages gives zero and zero. The history load uses it to decide whether a
-// depth limit is met.
-func (db *DB) MessageBounds(ctx context.Context, chatID int64) (count int, oldest int64, err error) {
-	tx, err := db.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return 0, 0, fmt.Errorf("begin message bounds %d: %w", chatID, err)
-	}
-	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx,
-		`SELECT count(*) FROM messages INDEXED BY messages_chat_out_idx WHERE chat_id=? AND deleted_at IS NULL`, chatID).Scan(&count)
-	if err != nil {
-		return 0, 0, fmt.Errorf("read message bounds %d: %w", chatID, err)
-	}
-	err = tx.QueryRowContext(ctx,
-		`SELECT date FROM messages WHERE chat_id=? AND deleted_at IS NULL ORDER BY date, id LIMIT 1`, chatID).Scan(&oldest)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
+// MessageBounds returns the oldest live date and a count capped at the
+// requested depth. Date-only checks need just one row to distinguish an empty chat.
+func (db *DB) MessageBounds(ctx context.Context, chatID int64, depth int) (count int, oldest int64, err error) {
+	const first = `SELECT date FROM messages WHERE chat_id=? AND deleted_at IS NULL ORDER BY date,id LIMIT 1`
+	if depth <= 0 {
+		err = db.read.QueryRowContext(ctx, first, chatID).Scan(&oldest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, nil
+		}
+		count = 1
+	} else {
+		err = db.read.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM messages INDEXED BY messages_chat_out_idx WHERE chat_id=? AND deleted_at IS NULL LIMIT ?)), COALESCE((`+first+`),0)`, chatID, depth, chatID).Scan(&count, &oldest)
 	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("read message bounds %d: %w", chatID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, fmt.Errorf("commit message bounds %d: %w", chatID, err)
 	}
 	return count, oldest, nil
 }
@@ -312,7 +302,7 @@ func (db *DB) saveCatchupPage(ctx context.Context, chatID int64, messages []Mess
 		if gap != nil {
 			requestedAt = gap.RequestedAt
 		}
-		if err := upsertMessagesTx(ctx, tx, messages, last, now, requestedAt); err != nil {
+		if err := upsertMessagesTx(ctx, tx, messages, last, now, nil, requestedAt); err != nil {
 			return err
 		}
 	}

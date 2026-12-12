@@ -1,0 +1,6 @@
+    Lists available updates, retractions and deprecations in the module graph.
+
+  What runs
+    1. Ask the Go module proxy about direct and transitive dependencies.
+
+    Uses temporary module files. Updates are informational.

@@ -537,3 +537,20 @@ func TestEmbedContextLengthCancellation(t *testing.T) {
 		t.Fatalf("requests = %d", len(f.requests()))
 	}
 }
+
+func TestIdentityLeavesIdleModelUnloaded(t *testing.T) {
+	f := newFake(t, lengthVectors)
+	c := f.client(t, Options{})
+	for _, digest := range []string{"old", "new"} {
+		f.mu.Lock()
+		f.tags = fmt.Sprintf(`{"models":[{"name":"bge-m3:latest","digest":%q}]}`, digest)
+		f.mu.Unlock()
+		got, err := c.Identity(t.Context())
+		if err != nil || got.Digest != digest || got.Dim != 0 {
+			t.Fatalf("identity=%+v err=%v", got, err)
+		}
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Fatalf("identity lookup embedded %d times", n)
+	}
+}

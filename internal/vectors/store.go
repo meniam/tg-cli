@@ -117,6 +117,7 @@ type Store struct {
 	// groups are immutable; database reads and new generations are built outside it.
 	mu         sync.RWMutex
 	groups     map[modelKey]*group
+	lastRead   map[modelKey]time.Time
 	mutationMu sync.Mutex
 	loading    map[modelKey]*groupLoad
 	generation uint64
@@ -197,7 +198,7 @@ func Open(path string) (*Store, error) {
 		write.Close()
 		return nil, fmt.Errorf("connect vectors read pool: %w", err)
 	}
-	return &Store{path: path, write: write, read: read, now: time.Now, groups: map[modelKey]*group{}}, nil
+	return &Store{path: path, write: write, read: read, now: time.Now, groups: map[modelKey]*group{}, lastRead: make(map[modelKey]time.Time)}, nil
 }
 
 // Optimize refreshes SQLite planner statistics when needed.
@@ -282,16 +283,33 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.groups = map[modelKey]*group{}
+		clear(s.lastRead)
 		s.mu.Unlock()
 		s.closeErr = errors.Join(s.read.Close(), s.write.Close())
 	})
 	return s.closeErr
 }
 
+// ReleaseIdle drops the store's references only. In-flight searches retain
+// their immutable snapshot, and a subsequent query reloads it from SQLite.
+// Index writes do not count as reads.
+func (s *Store) ReleaseIdle(idle time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for k, at := range s.lastRead {
+		if now.Sub(at) >= idle {
+			delete(s.groups, k)
+			delete(s.lastRead, k)
+		}
+	}
+}
+
 // invalidate drops every loaded group; the next search reloads what it needs.
 func (s *Store) invalidate() {
 	s.mu.Lock()
 	s.groups = map[modelKey]*group{}
+	clear(s.lastRead)
 	s.generation++
 	s.mu.Unlock()
 }
@@ -373,6 +391,36 @@ ON CONFLICT (chat_id, first_id) DO UPDATE SET
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit put: %w", err)
+	}
+	s.updateGroups(rows, nil, nil)
+	return nil
+}
+
+// UpdateMetadata keeps the original embedding and timestamp for identical text.
+// Match the old hash and model so a concurrent replacement cannot be relabelled.
+func (s *Store) UpdateMetadata(ctx context.Context, updates []FragmentMeta) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows := make([]prepared, len(updates))
+	for i, m := range updates {
+		rows[i].meta = m
+		err := tx.QueryRowContext(ctx, `UPDATE fragments SET topic_id=?,last_id=?,starts_at=?,ends_at=?,chars=?
+ WHERE chat_id=? AND first_id=? AND model=? AND model_digest=? AND text_hash=?
+ RETURNING vec,dim,embedded_at`, m.TopicID, m.LastID, m.StartsAt, m.EndsAt, m.Chars, m.ChatID, m.FirstID, m.Model, m.ModelDigest, m.TextHash).Scan(&rows[i].blob, &rows[i].meta.Dim, &rows[i].meta.EmbeddedAt)
+		if err != nil {
+			return fmt.Errorf("update fragment %d/%d: %w", m.ChatID, m.FirstID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.updateGroups(rows, nil, nil)
 	return nil
@@ -476,10 +524,6 @@ func (s *Store) DeleteChats(ctx context.Context, chatIDs []int64) error {
 
 // updateGroups publishes immutable generations for cached models after a commit.
 func (s *Store) updateGroups(rows []prepared, deleted map[Key]struct{}, chats map[int64]struct{}) {
-	changes := make(map[Key]prepared, len(rows))
-	for _, r := range rows {
-		changes[r.meta.Key()] = r
-	}
 	s.mu.Lock()
 	s.generation++
 	snapshot := make(map[modelKey]*group, len(s.groups))
@@ -487,43 +531,17 @@ func (s *Store) updateGroups(rows []prepared, deleted map[Key]struct{}, chats ma
 		snapshot[k] = g
 	}
 	s.mu.Unlock()
+	if len(snapshot) == 0 {
+		return
+	}
+	changes := make(map[Key]prepared, len(rows))
+	for _, r := range rows {
+		changes[r.meta.Key()] = r
+	}
 	for key, old := range snapshot {
-		type item struct {
-			meta FragmentMeta
-			vec  []float32
-		}
-		items := make([]item, 0, len(old.metas)+len(rows))
-		changed := false
-		for i, m := range old.metas {
-			_, replace := changes[m.Key()]
-			_, remove := deleted[m.Key()]
-			_, dropChat := chats[m.ChatID]
-			if replace || remove || dropChat {
-				changed = true
-				continue
-			}
-			items = append(items, item{m, old.data[i*old.dim : (i+1)*old.dim]})
-		}
-		for _, r := range changes {
-			if r.meta.Model == key.model && r.meta.ModelDigest == key.digest {
-				changed = true
-				items = append(items, item{r.meta, decodeVec(nil, r.blob)})
-			}
-		}
-		if !changed {
+		next := old.apply(key, changes, deleted, chats)
+		if next == nil {
 			continue
-		}
-		sort.Slice(items, func(i, j int) bool {
-			a, b := items[i].meta, items[j].meta
-			return a.ChatID < b.ChatID || a.ChatID == b.ChatID && a.FirstID < b.FirstID
-		})
-		next := &group{metas: make([]FragmentMeta, 0, len(items)), data: make([]float32, 0, len(items)*old.dim)}
-		for _, it := range items {
-			if next.dim == 0 {
-				next.dim = len(it.vec)
-			}
-			next.metas = append(next.metas, it.meta)
-			next.data = append(next.data, it.vec...)
 		}
 		s.mu.Lock()
 		if s.groups[key] == old {
@@ -531,6 +549,114 @@ func (s *Store) updateGroups(rows []prepared, deleted map[Key]struct{}, chats ma
 		}
 		s.mu.Unlock()
 	}
+}
+
+// apply copies only blocks touched by this transaction. Readers may still
+// own any prior generation, so even the block containing a single edit is new.
+func (g *group) apply(model modelKey, changes map[Key]prepared, deleted map[Key]struct{}, drop map[int64]struct{}) *group {
+	byBlock := make(map[int][]Key)
+	added := make(map[int64][]vectorRow)
+	route := func(k Key) {
+		i := sort.Search(len(g.chats), func(i int) bool {
+			b := g.chats[i]
+			return b.id > k.ChatID || b.id == k.ChatID && b.rows[len(b.rows)-1].meta.FirstID >= k.FirstID
+		})
+		if i == len(g.chats) || g.chats[i].id != k.ChatID {
+			if i == 0 || g.chats[i-1].id != k.ChatID {
+				if r, ok := changes[k]; ok && r.meta.Model == model.model && r.meta.ModelDigest == model.digest {
+					added[k.ChatID] = append(added[k.ChatID], vectorRow{r.meta, decodeVec(nil, r.blob)})
+				}
+				return
+			}
+			i--
+		}
+		byBlock[i] = append(byBlock[i], k)
+	}
+	for k := range changes {
+		route(k)
+	}
+	for k := range deleted {
+		route(k)
+	}
+	if len(byBlock) == 0 && len(added) == 0 && len(drop) == 0 {
+		return nil
+	}
+	next := &group{chats: make([]chatBlock, 0, len(g.chats)+len(added))}
+	changed := false
+	for i, b := range g.chats {
+		if _, ok := drop[b.id]; ok {
+			changed = true
+			continue
+		}
+		keys := byBlock[i]
+		if len(keys) == 0 {
+			next.chats = append(next.chats, b)
+			continue
+		}
+		rows := make([]vectorRow, 0, len(b.rows)+len(keys))
+		for _, r := range b.rows {
+			k := r.meta.Key()
+			_, replace := changes[k]
+			_, remove := deleted[k]
+			if replace || remove {
+				changed = true
+				continue
+			}
+			rows = append(rows, r)
+		}
+		for _, k := range keys {
+			if r, ok := changes[k]; ok && r.meta.Model == model.model && r.meta.ModelDigest == model.digest {
+				rows = append(rows, vectorRow{r.meta, decodeVec(nil, r.blob)})
+				changed = true
+			}
+		}
+		next.addBlocks(b.id, rows)
+	}
+	if !changed && len(added) == 0 {
+		return nil
+	}
+	for id, rows := range added {
+		next.addBlocks(id, rows)
+	}
+	if len(added) > 0 {
+		sort.SliceStable(next.chats, func(i, j int) bool { return next.chats[i].id < next.chats[j].id })
+	}
+	for i := range next.chats {
+		b := &next.chats[i]
+		b.prefixLast = b.maxLast
+		if i > 0 && next.chats[i-1].id == b.id {
+			b.prefixLast = max(b.prefixLast, next.chats[i-1].prefixLast)
+		}
+		next.count += len(b.rows)
+		next.dim = len(b.rows[0].vec)
+	}
+	return next
+}
+
+func (g *group) addBlocks(id int64, rows []vectorRow) {
+	sort.Slice(rows, func(i, j int) bool { return rows[i].meta.FirstID < rows[j].meta.FirstID })
+	split := cap(rows) > blockRows*2
+	for len(rows) > 0 {
+		n := min(len(rows), blockRows)
+		part := rows[:n:n]
+		// A surviving block must not retain an entire large insertion batch.
+		if split {
+			part = append([]vectorRow(nil), part...)
+		}
+		b := chatBlock{id: id, rows: part}
+		for i := range b.rows {
+			b.maxLast = max(b.maxLast, b.rows[i].meta.LastID)
+		}
+		g.chats = append(g.chats, b)
+		rows = rows[n:]
+	}
+}
+
+// HasFragments avoids counting the entire file before a semantic query.
+func (s *Store) HasFragments(ctx context.Context) (bool, error) {
+	var present bool
+	err := s.read.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fragments)`).Scan(&present)
+	return present, err
 }
 
 // List returns the metadata of every fragment, without vectors, ordered by
@@ -563,6 +689,11 @@ func (s *Store) ChatIDs(ctx context.Context) ([]int64, error) {
 // ListChat returns the metadata of one chat, ordered by fragment key.
 func (s *Store) ListChat(ctx context.Context, chatID int64) ([]FragmentMeta, error) {
 	return s.list(ctx, " WHERE chat_id = ?", []any{chatID})
+}
+
+// ListKey reads at most one fragment for an incremental index pass.
+func (s *Store) ListKey(ctx context.Context, key Key) ([]FragmentMeta, error) {
+	return s.list(ctx, " WHERE chat_id=? AND first_id=?", []any{key.ChatID, key.FirstID})
 }
 
 func (s *Store) list(ctx context.Context, where string, args []any) ([]FragmentMeta, error) {

@@ -1,0 +1,9 @@
+    Compares five samples per benchmark with the local reference.
+
+  What runs
+    1. Run storage and search benchmarks on synthetic data.
+    2. Compare median time and bytes allocated per operation.
+
+    Run just bench-baseline on the reference revision first.
+    A slowdown above 30% or an allocation increase above 20% plus 1 KiB
+    exits nonzero. Repeat under the same load before drawing conclusions.
