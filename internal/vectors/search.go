@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // Index finds the fragments nearest to a query vector. Store implements it by
@@ -78,13 +79,21 @@ type candidate struct {
 }
 
 func (g *group) top(ctx context.Context, q []float32, k int, opts SearchOptions) ([]Hit, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	best := make([]candidate, 0, min(k, len(g.metas)))
 	var (
 		lastChat    int64
 		lastAllowed bool
 		haveLast    bool
 	)
-	for row := range g.metas {
+	start, end := 0, len(g.metas)
+	if opts.ChatID != nil {
+		start = sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID >= *opts.ChatID })
+		end = sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID > *opts.ChatID })
+	}
+	for row := start; row < end; row++ {
 		if row&4095 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -124,6 +133,26 @@ func (g *group) top(ctx context.Context, q []float32, k int, opts SearchOptions)
 	return hits, nil
 }
 
+// MetadataForChats returns metadata from a model generation for selected chats.
+func (s *Store) MetadataForChats(ctx context.Context, model, digest string, chats []int64) ([]FragmentMeta, bool, error) {
+	g, err := s.loadGroup(ctx, modelKey{model, digest})
+	if err != nil {
+		return nil, false, err
+	}
+	seen := make(map[int64]struct{}, len(chats))
+	var result []FragmentMeta
+	for _, id := range chats {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		start := sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID >= id })
+		end := sort.Search(len(g.metas), func(i int) bool { return g.metas[i].ChatID > id })
+		result = append(result, g.metas[start:end]...)
+	}
+	return result, len(g.metas) != 0, nil
+}
+
 // dot returns the scalar product of a and b, which must have equal length.
 func dot(a, b []float32) float32 {
 	n := len(a)
@@ -142,26 +171,58 @@ func dot(a, b []float32) float32 {
 	return (s0 + s1) + (s2 + s3)
 }
 
-// loadGroup returns the loaded group for key, reading it from the file on the
-// first use after any write.
+type groupLoad struct {
+	ready chan struct{}
+	err   error
+}
+
+// loadGroup shares a load without holding the group lock during database I/O.
 func (s *Store) loadGroup(ctx context.Context, key modelKey) (*group, error) {
-	s.mu.RLock()
-	g, ok := s.groups[key]
-	s.mu.RUnlock()
-	if ok {
-		return g, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if g, ok := s.groups[key]; ok {
+			s.mu.Unlock()
+			return g, nil
+		}
+		if flight := s.loading[key]; flight != nil {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-flight.ready:
+				if flight.err != nil && !errors.Is(flight.err, context.Canceled) && !errors.Is(flight.err, context.DeadlineExceeded) {
+					return nil, flight.err
+				}
+				continue
+			}
+		}
+		if s.loading == nil {
+			s.loading = make(map[modelKey]*groupLoad)
+		}
+		flight := &groupLoad{ready: make(chan struct{})}
+		s.loading[key] = flight
+		generation := s.generation
+		s.mu.Unlock()
+		g, err := s.readGroup(ctx, key)
+		s.mu.Lock()
+		stale := generation != s.generation
+		if err == nil && !stale {
+			s.groups[key] = g
+		}
+		flight.err = err
+		delete(s.loading, key)
+		close(flight.ready)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if !stale {
+			return g, nil
+		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if g, ok := s.groups[key]; ok {
-		return g, nil
-	}
-	g, err := s.readGroup(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	s.groups[key] = g
-	return g, nil
 }
 
 func (s *Store) readGroup(ctx context.Context, key modelKey) (*group, error) {

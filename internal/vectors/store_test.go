@@ -595,3 +595,151 @@ func TestCloseIsIdempotent(t *testing.T) {
 		t.Errorf("Close results differ: %v vs %v", first, second)
 	}
 }
+
+func TestSearchAfterPutSeesNewVectorsWithoutFullReload(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	other := frag(2, 1, []float32{0, 1})
+	other.Model = "other"
+	if err := s.Put(ctx, []Fragment{frag(1, 1, []float32{1, 0}), other}); err != nil {
+		t.Fatal(err)
+	}
+	key := modelKey{testModel, testDigest}
+	otherKey := modelKey{"other", testDigest}
+	before, err := s.loadGroup(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := s.loadGroup(ctx, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, []Fragment{frag(1, 2, []float32{1, 0})}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.RLock()
+	after := s.groups[key]
+	still := s.groups[otherKey]
+	s.mu.RUnlock()
+	if after == nil || len(after.metas) != 2 || len(before.metas) != 1 || still != unchanged {
+		t.Fatalf("cached groups were dropped or changed in place")
+	}
+	hits, err := s.Search(ctx, []float32{1, 0}, 10, searchOpts())
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("hits = %v, err = %v", hits, err)
+	}
+}
+
+type countingContext struct {
+	context.Context
+	calls int
+}
+
+func (c *countingContext) Err() error { c.calls++; return c.Context.Err() }
+
+func TestChatFilterUsesRange(t *testing.T) {
+	g := &group{dim: 1}
+	for i := int64(0); i < 20000; i++ {
+		g.metas = append(g.metas, FragmentMeta{ChatID: i, FirstID: 1})
+		g.data = append(g.data, 1)
+	}
+	ctx := &countingContext{Context: context.Background()}
+	chat := int64(19999)
+	hits, err := g.top(ctx, []float32{1}, 1, SearchOptions{ChatID: &chat})
+	if err != nil || len(hits) != 1 || hits[0].Key.ChatID != chat {
+		t.Fatalf("hits = %v, err = %v", hits, err)
+	}
+	if ctx.calls > 1 {
+		t.Fatalf("checked cancellation %d times while looking up one chat", ctx.calls)
+	}
+}
+
+func TestGroupLoadWaitIsCancellable(t *testing.T) {
+	s := openTemp(t)
+	s.read.SetMaxOpenConns(1)
+	held, err := s.read.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	first, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = s.Search(first, []float32{1, 0}, 1, searchOpts()) }()
+	deadline := time.Now().Add(time.Second)
+	for s.read.Stats().WaitCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s.read.Stats().WaitCount == 0 {
+		t.Fatal("load did not wait for the connection")
+	}
+	second, stop := context.WithCancel(context.Background())
+	stop()
+	result := make(chan error, 1)
+	go func() { _, err := s.Search(second, []float32{1, 0}, 1, searchOpts()); result <- err }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(10 * time.Millisecond):
+		cancel()
+		<-done
+		t.Fatal("group load wait ignored cancellation")
+	}
+	cancel()
+	<-done
+}
+
+func TestDeleteKeysRemovesOnlyGiven(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	rows := make([]Fragment, 0, 504)
+	for i := int64(1); i <= 504; i++ {
+		rows = append(rows, frag(1, i, []float32{1, 0}))
+	}
+	if err := s.Put(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	deleter, ok := any(s).(interface {
+		DeleteKeys(context.Context, []Key) error
+	})
+	if !ok {
+		t.Fatal("Store does not support deleting keys in a batch")
+	}
+	keys := make([]Key, 0, 501)
+	for i := int64(1); i <= 501; i++ {
+		keys = append(keys, Key{ChatID: 1, FirstID: i})
+	}
+	if err := deleter.DeleteKeys(ctx, keys); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].FirstID != 502 || got[1].FirstID != 503 || got[2].FirstID != 504 {
+		t.Fatalf("remaining fragments = %v", got)
+	}
+}
+
+func TestSearchAfterDeletingLastVectorAllowsNewDimension(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if err := s.Put(ctx, []Fragment{frag(1, 1, []float32{1, 0})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Search(ctx, []float32{1, 0}, 1, searchOpts()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteKeys(ctx, []Key{{ChatID: 1, FirstID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, []Fragment{frag(1, 2, []float32{1, 0, 0})}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search(ctx, []float32{1, 0, 0}, 1, searchOpts())
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("hits = %v, err = %v", hits, err)
+	}
+}

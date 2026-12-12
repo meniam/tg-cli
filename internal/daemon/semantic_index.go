@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"sort"
 	"sync"
 	"time"
 
@@ -56,9 +58,17 @@ type semanticIndexer struct {
 	cancelRun context.CancelFunc
 	// pending records a trigger that arrived during a run: the run has already
 	// read the messages, so one more run follows it.
-	pending bool
-	st      rpc.SemanticIndexStatus
+	pending    bool
+	st         rpc.SemanticIndexStatus
+	dirty      map[int64]struct{}
+	allDirty   bool
+	completed  bool
+	lastFilter store.ChatFilter
+	lastModel  embed.ModelInfo
+	chatCounts map[int64]semanticChatCount
 }
+
+type semanticChatCount struct{ total, indexed int }
 
 // newSemanticIndexer builds the worker; start launches it. A nil clock means
 // the real one.
@@ -72,6 +82,7 @@ func newSemanticIndexer(d *daemon, cfg SemanticSearchConfig, clock historySyncCl
 	return &semanticIndexer{
 		d: d, cfg: cfg, clock: clock, pause: semanticIndexPause,
 		done: make(chan struct{}), wake: make(chan struct{}, 1),
+		allDirty: true, dirty: make(map[int64]struct{}), chatCounts: make(map[int64]semanticChatCount),
 		st: rpc.SemanticIndexStatus{Enabled: true, State: rpc.SemanticIndexIdle},
 	}
 }
@@ -89,9 +100,9 @@ func (d *daemon) startSemanticIndex(ctx context.Context, clock historySyncClock)
 
 // triggerSemanticIndex asks for a run after new messages arrived. It is a no-op
 // when the indexer does not exist.
-func (d *daemon) triggerSemanticIndex() {
+func (d *daemon) triggerSemanticIndex(chats ...int64) {
 	if d.semanticIndex != nil {
-		d.semanticIndex.trigger()
+		d.semanticIndex.trigger(chats...)
 	}
 }
 
@@ -160,9 +171,19 @@ func (x *semanticIndexer) reserveLocked() context.Context {
 }
 
 // trigger asks for a run. During a run it only remembers the request.
-func (x *semanticIndexer) trigger() {
+func (x *semanticIndexer) trigger(chats ...int64) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if len(chats) == 0 {
+		x.allDirty = true
+	} else {
+		if x.dirty == nil {
+			x.dirty = make(map[int64]struct{})
+		}
+		for _, chat := range chats {
+			x.dirty[chat] = struct{}{}
+		}
+	}
 	if x.running {
 		x.pending = true
 		return
@@ -281,85 +302,149 @@ func fragmentsOf(msgs []store.FragmentMessage) (frags []fragment, text func(vect
 }
 
 // pass is one run. It reads, reconciles and embeds; it returns how it ended.
-func (x *semanticIndexer) pass(ctx context.Context) outcome {
+func (x *semanticIndexer) pass(ctx context.Context) (out outcome) {
 	d := x.d
 	policy := d.policy()
 	if policy.Closed() {
-		// The access file could not be read, so every chat counts as closed. The
-		// index is derived data and the search path filters by chat itself: keep
-		// what exists instead of dropping the whole index for a typo.
 		return outcome{state: rpc.SemanticIndexError, reason: "the access policy could not be read"}
 	}
-	msgs, err := d.store.MessagesForFragments(ctx, chatFilter(policy))
-	if err != nil {
-		return x.failure(ctx, "read messages", err)
-	}
-	frags, text := fragmentsOf(msgs)
-	stored, err := d.vectors.List(ctx)
-	if err != nil {
-		return x.failure(ctx, "list vectors", err)
-	}
-	removed, err := x.removeStale(ctx, frags, stored)
-	if err != nil {
-		return x.failure(ctx, "remove vectors", err)
-	}
-	x.update(func(s *rpc.SemanticIndexStatus) { s.Total, s.Removed = len(frags), removed })
-
 	info, err := d.embedder.Info(ctx)
 	if err != nil {
 		return x.failure(ctx, "model info", err)
 	}
-	byKey := make(map[vectors.Key]vectors.FragmentMeta, len(stored))
-	for _, m := range stored {
-		byKey[m.Key()] = m
-	}
-	jobs, indexed := x.plan(frags, byKey, info)
+	filter := chatFilter(policy)
+	x.mu.Lock()
+	full := !x.completed || x.allDirty || !reflect.DeepEqual(filter, x.lastFilter) || info.Name != x.lastModel.Name || info.Digest != x.lastModel.Digest
+	dirty := x.dirty
+	x.dirty = make(map[int64]struct{})
+	x.allDirty = false
+	x.mu.Unlock()
+	defer func() {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if out.state != rpc.SemanticIndexIdle || out.reason != "" {
+			if full {
+				x.allDirty = true
+			} else {
+				for id := range dirty {
+					x.dirty[id] = struct{}{}
+				}
+			}
+		} else {
+			x.completed = true
+			x.lastFilter = filter
+			x.lastModel = info
+		}
+	}()
 	x.update(func(s *rpc.SemanticIndexStatus) {
-		s.Model, s.ModelDigest, s.Indexed = info.Name, info.Digest, indexed
+		s.Model, s.ModelDigest = info.Name, info.Digest
 		s.CoverageMeasured = true
 	})
-	return x.embedAll(ctx, jobs, text, info)
+	var all []store.FragmentMessage
+	if full {
+		// Temporary adapter until the paginated source from D13 is merged.
+		all, err = d.store.MessagesForFragments(ctx, filter)
+		if err != nil {
+			return x.failure(ctx, "read messages", err)
+		}
+		stored, e := d.vectors.List(ctx)
+		if e != nil {
+			return x.failure(ctx, "list vectors", e)
+		}
+		dirty = make(map[int64]struct{})
+		for _, m := range all {
+			dirty[m.ChatID] = struct{}{}
+		}
+		for _, m := range stored {
+			dirty[m.ChatID] = struct{}{}
+		}
+		x.chatCounts = make(map[int64]semanticChatCount)
+		x.update(func(s *rpc.SemanticIndexStatus) { s.Total, s.Indexed = 0, 0 })
+	}
+	ids := make([]int64, 0, len(dirty))
+	for id := range dirty {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	pos := 0
+	for _, id := range ids {
+		var msgs []store.FragmentMessage
+		if full {
+			for pos < len(all) && all[pos].ChatID < id {
+				pos++
+			}
+			start := pos
+			for pos < len(all) && all[pos].ChatID == id {
+				pos++
+			}
+			msgs = all[start:pos]
+		} else if policy.Allowed(id) {
+			msgs, err = d.store.MessagesForFragments(ctx, store.ChatFilter{Allow: []int64{id}})
+			if err != nil {
+				return x.failure(ctx, "read messages", err)
+			}
+		}
+		frags, text := fragmentsOf(msgs)
+		stored, e := d.vectors.ListChat(ctx, id)
+		if e != nil {
+			return x.failure(ctx, "list vectors", e)
+		}
+		removed, e := x.removeStale(ctx, frags, stored)
+		if e != nil {
+			return x.failure(ctx, "remove vectors", e)
+		}
+		byKey := make(map[vectors.Key]vectors.FragmentMeta, len(stored))
+		for _, m := range stored {
+			byKey[m.Key()] = m
+		}
+		jobs, indexed := x.plan(frags, byKey, info)
+		old := x.chatCounts[id]
+		x.chatCounts[id] = semanticChatCount{total: len(frags), indexed: indexed}
+		x.update(func(s *rpc.SemanticIndexStatus) {
+			s.Total += len(frags) - old.total
+			s.Indexed += indexed - old.indexed
+			s.Removed += removed
+		})
+		before := x.status().Indexed
+		result := x.embedAll(ctx, jobs, text, info)
+		fresh := x.status().Indexed - before
+		count := x.chatCounts[id]
+		count.indexed += fresh
+		x.chatCounts[id] = count
+		if result != idleOutcome {
+			return result
+		}
+		// A changed but still-open fragment must be revisited once it closes.
+		for _, f := range frags {
+			if m, ok := byKey[f.key()]; ok && m.Model == info.Name && m.ModelDigest == info.Digest && m.TextHash != f.hash && x.clock.Now().Unix()-f.span.EndsAt < int64(semanticOpenAge/time.Second) && int64(f.span.Chars)-m.Chars < semanticOpenGrowth {
+				x.mu.Lock()
+				x.dirty[id] = struct{}{}
+				x.mu.Unlock()
+				break
+			}
+		}
+	}
+	return idleOutcome
 }
 
 // removeStale drops the stored fragments that the new cutting does not have: a
-// closed chat, a deleted message, a fragment that stopped being long enough. A
-// chat that loses all its fragments goes in one transaction. It returns the
-// number of fragments removed.
+// closed chat, a deleted message, a fragment that stopped being long enough.
+// Stale keys are removed in one transaction. It returns the number removed.
 func (x *semanticIndexer) removeStale(ctx context.Context, frags []fragment, stored []vectors.FragmentMeta) (int, error) {
 	keep := make(map[vectors.Key]struct{}, len(frags))
 	for _, f := range frags {
 		keep[f.key()] = struct{}{}
 	}
-	perChat := map[int64]int{}
-	stale := map[int64][]int64{}
-	var order []int64
+	var stale []vectors.Key
 	for _, m := range stored {
-		perChat[m.ChatID]++
-		if _, ok := keep[m.Key()]; ok {
-			continue
+		if _, ok := keep[m.Key()]; !ok {
+			stale = append(stale, m.Key())
 		}
-		if _, seen := stale[m.ChatID]; !seen {
-			order = append(order, m.ChatID)
-		}
-		stale[m.ChatID] = append(stale[m.ChatID], m.FirstID)
 	}
-	removed := 0
-	for _, chat := range order {
-		firsts := stale[chat]
-		if len(firsts) == perChat[chat] {
-			if err := x.d.vectors.DeleteChats(ctx, []int64{chat}); err != nil {
-				return removed, err
-			}
-		} else {
-			for _, first := range firsts {
-				if err := x.d.vectors.Delete(ctx, chat, first); err != nil {
-					return removed, err
-				}
-			}
-		}
-		removed += len(firsts)
+	if err := x.d.vectors.DeleteKeys(ctx, stale); err != nil {
+		return 0, err
 	}
-	return removed, nil
+	return len(stale), nil
 }
 
 // embedJob is a fragment to embed. fresh is true when the fragment has no vector
