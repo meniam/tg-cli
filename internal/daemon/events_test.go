@@ -659,3 +659,21 @@ func TestDeleteOfTwoChatsSplits(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayAfterAgePruneKeepsMiddleEvent(t *testing.T) {
+	d, _, db, _ := accessTestDaemon(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, age := range []time.Duration{0, -8 * 24 * time.Hour, 0} {
+		if _, _, err := db.AddEvent(ctx, store.Event{Type: rpc.EventMessageNew, CreatedAt: now.Add(age), Payload: json.RawMessage(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.PruneEvents(ctx, now.Add(-7*24*time.Hour), 100); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := d.replayEvents(ctx, rpc.SubscribeParams{After: "1.0.0.0"})
+	if err != nil || len(plan.Events) != 2 {
+		t.Fatalf("events=%+v err=%v", plan.Events, err)
+	}
+}

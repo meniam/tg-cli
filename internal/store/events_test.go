@@ -131,3 +131,39 @@ func TestEventsMigrationUpgradesVersionTwoDatabase(t *testing.T) {
 		t.Errorf("event after upgrade: id=%d inserted=%v err=%v", id, inserted, err)
 	}
 }
+
+func TestPruneKeepsContiguousJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ages []time.Duration
+		want []int64
+	}{
+		{"old middle", []time.Duration{0, -8 * 24 * time.Hour, 0}, []int64{1, 2, 3}},
+		{"old prefix", []time.Duration{-8 * 24 * time.Hour, -8 * 24 * time.Hour, 0}, []int64{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			ctx := context.Background()
+			now := time.Now()
+			for _, age := range tc.ages {
+				if _, _, err := db.AddEvent(ctx, Event{Type: "message.new", CreatedAt: now.Add(age), Payload: json.RawMessage(`{}`)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.PruneEvents(ctx, now.Add(-7*24*time.Hour), 100); err != nil {
+				t.Fatal(err)
+			}
+			events, err := db.EventsAfter(ctx, 0, EventFilter{}, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int64
+			for _, e := range events {
+				ids = append(ids, e.ID)
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Fatalf("ids=%v want=%v", ids, tc.want)
+			}
+		})
+	}
+}
