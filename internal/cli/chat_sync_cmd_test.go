@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"tg-cli/internal/exitcode"
 	"tg-cli/internal/rpc"
 )
@@ -196,5 +198,13 @@ func TestChatSyncSchema(t *testing.T) {
 	}
 	if !reflect.DeepEqual(status.Item.Fields, status.ChatFields) {
 		t.Fatalf("list and chat job fields differ: list=%+v chat=%+v", status.Item.Fields, status.ChatFields)
+	}
+}
+
+func TestChatSyncStartMentionsHistoryLimit(t *testing.T) {
+	a := &app{specs: make(map[*cobra.Command]commandSpec)}
+	cmd, _, err := a.chatSyncCommand().Find([]string{"start"})
+	if err != nil || !strings.Contains(cmd.Long, "history_limit") {
+		t.Fatalf("start description: %q, err=%v", cmd.Long, err)
 	}
 }
