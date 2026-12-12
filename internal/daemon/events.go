@@ -141,14 +141,18 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 					for _, chat := range deleteChats {
 						part := event
 						part.ChatID = &chat
-						part.DedupKey = fmt.Sprintf("%s:chat:%d", event.DedupKey, chat)
+						if event.DedupKey != "" {
+							part.DedupKey = fmt.Sprintf("%s:chat:%d", event.DedupKey, chat)
+						}
 						part.Data, _ = json.Marshal(rpc.MessageDeleteData{ChatID: &chat, IDs: grouped[chat]})
 						d.handleEventLocked(part)
 					}
 					if len(unknown) > 0 && !policy.Enabled() {
 						part := event
 						part.Data, _ = json.Marshal(rpc.MessageDeleteData{IDs: unknown})
-						part.DedupKey += ":unknown"
+						if part.DedupKey != "" {
+							part.DedupKey += ":unknown"
+						}
 						d.handleEventLocked(part)
 					}
 					return
