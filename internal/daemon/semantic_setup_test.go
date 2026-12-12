@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -46,5 +47,16 @@ func TestOpenSemanticReportsABadAddress(t *testing.T) {
 	defer closeFn()
 	if d.vectors != nil || d.embedder != nil || d.semanticFailure == "" {
 		t.Fatalf("a non-loopback address must be refused: vectors=%v embedder=%v failure=%q", d.vectors, d.embedder, d.semanticFailure)
+	}
+}
+
+func TestOpenSemanticRefusesCollision(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vectors.db-wal")
+	d := &daemon{opts: Options{Paths: Paths{DatabaseDir: dir, Database: path}, SemanticSearch: SemanticSearchConfig{Enabled: true, OllamaURL: "http://127.0.0.1:11434", Model: "bge-m3", Batch: 16}}, log: discardLogger()}
+	closeFn := d.openSemantic()
+	defer closeFn()
+	if d.vectors != nil || d.semanticFailure == "" {
+		t.Fatalf("collision accepted: vectors=%v failure=%q", d.vectors, d.semanticFailure)
 	}
 }
