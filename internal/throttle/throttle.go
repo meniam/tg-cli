@@ -93,6 +93,9 @@ func (w *Wait) Duration() time.Duration {
 	return time.Duration(w.nanoseconds.Load())
 }
 
+// Add records time spent waiting outside the admission queue.
+func (w *Wait) Add(d time.Duration) { w.add(d) }
+
 func (w *Wait) add(d time.Duration) {
 	if w != nil && d > 0 {
 		w.nanoseconds.Add(int64(d))

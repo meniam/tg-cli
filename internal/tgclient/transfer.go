@@ -106,7 +106,10 @@ func (f fileInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.D
 		}
 		retries++
 		waited += delay
-		if err := waitFileRetry(ctx, delay); err != nil {
+		started := time.Now()
+		err = waitFileRetry(ctx, delay)
+		throttle.WaitFromContext(ctx).Add(time.Since(started))
+		if err != nil {
 			return err
 		}
 	}
