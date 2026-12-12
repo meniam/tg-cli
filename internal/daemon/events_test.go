@@ -151,7 +151,7 @@ func TestDeleteWithoutChatIDMarksKnownMessagesAndPreservesEvent(t *testing.T) {
 		{"unfiltered private", "", []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
 		{"unfiltered unknown id", "", []savedMessage{{1, 9}}, []int{1234}, 0, []bool{false}, true, 0},
 		{"filtered open", `{"allow":[1]}`, []savedMessage{{1, 9}}, []int{9}, 0, []bool{true}, true, 1},
-		{"filtered closed among matches", `{"allow":[1]}`, []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{false, false}, false, 0},
+		{"filtered closed among matches", `{"allow":[1]}`, []savedMessage{{1, 9}, {2, 10}}, []int{9, 10}, 0, []bool{true, false}, true, 1},
 		{"filtered unknown id", `{"allow":[1]}`, []savedMessage{{1, 9}}, []int{1234}, 0, []bool{false}, false, 0},
 		{"channel with chat id", "", []savedMessage{{channelID, 9}}, []int{9}, channelID, []bool{true}, true, channelID},
 	} {
@@ -178,6 +178,10 @@ func TestDeleteWithoutChatIDMarksKnownMessagesAndPreservesEvent(t *testing.T) {
 				want.ID = "1.0.0.0"
 				if tc.wantChat != 0 {
 					want.ChatID = &tc.wantChat
+				}
+				if tc.name == "filtered closed among matches" {
+					want.Data, _ = json.Marshal(rpc.MessageDeleteData{ChatID: &tc.wantChat, IDs: []int{9}})
+					want.DedupKey += ":chat:1"
 				}
 				gotJSON, err := json.Marshal(got)
 				if err != nil {

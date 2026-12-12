@@ -110,11 +110,6 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 				if len(deleteChats) == 0 {
 					return
 				}
-				for _, id := range deleteChats {
-					if !policy.Allowed(id) {
-						return
-					}
-				}
 			}
 			if len(deleteChats) > 0 {
 				grouped := make(map[int64][]int)
@@ -131,17 +126,25 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 					if len(chats) == 0 {
 						unknown = append(unknown, messageID)
 					}
+					visible := true
 					for _, chat := range chats {
-						grouped[chat] = append(grouped[chat], messageID)
+						if !policy.Allowed(chat) {
+							visible = false
+						}
 					}
-				}
-				if policy.Enabled() && len(unknown) > 0 {
-					return
+					if visible {
+						for _, chat := range chats {
+							grouped[chat] = append(grouped[chat], messageID)
+						}
+					}
 				}
 				if len(deleteChats) == 1 && len(unknown) == 0 {
 					event.ChatID = &deleteChats[0]
 				} else {
 					for _, chat := range deleteChats {
+						if len(grouped[chat]) == 0 {
+							continue
+						}
 						part := event
 						part.ChatID = &chat
 						if event.DedupKey != "" {
