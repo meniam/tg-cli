@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"tg-cli/internal/chatref"
@@ -117,6 +118,7 @@ type Telegram interface {
 
 // TelegramConfig is what a Telegram client needs to be created.
 type TelegramConfig struct {
+	Log *slog.Logger
 	// ClientPreset is the selected official preset, empty for an own application.
 	ClientPreset string
 	Network      netconf.Settings

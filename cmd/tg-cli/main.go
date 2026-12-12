@@ -119,6 +119,7 @@ func newTelegram(cfg daemon.TelegramConfig) (daemon.Telegram, error) {
 	}
 	client, err := tgclient.NewWithNetwork(tgclient.Config{
 		Network:     cfg.Network,
+		Log:         cfg.Log,
 		AppID:       cfg.AppID,
 		AppHash:     cfg.AppHash,
 		SessionPath: cfg.SessionPath,

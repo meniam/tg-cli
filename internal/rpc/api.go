@@ -102,6 +102,7 @@ type ConnectionInfo struct {
 	Connection        string `json:"connection"`
 	DC                int    `json:"dc,omitempty"`
 	Reconnects        int    `json:"reconnects"`
+	ClientRestarts    int    `json:"client_restarts"`
 }
 
 // StatusResult is the result of MethodStatus.

@@ -82,6 +82,7 @@ Index of `.agents/decisions/`. Rules: `decisions.md`.
 - 2026-11-24 — [Имя автора живого сообщения берётся из таблицы people, а старые строки дополняет миграция 0015](20261124_0027_live_message_sender_name_comes_from_people.md)
 - 2026-11-24 — [Удалённый аккаунт автора помечается полем sender.deleted, а не выдуманным именем](20261124_0039_deleted_account_is_marked_by_sender_deleted.md)
 - 2026-11-24 — [Признак deleted у человека берётся из сохранённого объекта Telegram в одном месте, upsertPeopleTx](20261124_0050_deleted_flag_of_people_comes_from_the_stored_object.md)
+- 2026-12-12 — [Daemon перезапускает клиент после ошибки записи состояния обновлений](20261212_1713_restart_client_after_state_storage_failure.md)
 - 2026-12-12 — [Отмена chat full прерывает ожидание FLOOD_WAIT](20261212_1721_chat_full_cancel_interrupts_flood_wait.md)
 - 2026-12-12 — [Статистика SQLite поддерживается через PRAGMA optimize](20261212_1728_sqlite_statistics_are_kept_by_pragma_optimize.md)
 - 2026-12-12 — [Индекс хронологии содержит chat_id, date и id](20261212_1731_chronology_index_holds_chat_date_and_id.md)

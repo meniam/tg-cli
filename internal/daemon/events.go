@@ -151,7 +151,7 @@ func (d *daemon) handleEvent(event rpc.Event) {
 		}
 	}
 	if err != nil {
-		d.storageGap()
+		d.storageGap(err)
 		return
 	}
 	switch event.Type {
@@ -257,8 +257,9 @@ func (d *daemon) withSenderName(ctx context.Context, data json.RawMessage) json.
 }
 
 func (d *daemon) retryEventWrite(ctx context.Context, write func() error) bool {
+	var err error
 	for attempt := 0; attempt < eventSaveAttempts; attempt++ {
-		if write() == nil {
+		if err = write(); err == nil {
 			return true
 		}
 		if attempt+1 < eventSaveAttempts {
@@ -268,12 +269,12 @@ func (d *daemon) retryEventWrite(ctx context.Context, write func() error) bool {
 			break
 		}
 	}
-	d.storageGap()
+	d.storageGap(err)
 	return false
 }
 
-func (d *daemon) storageGap() {
-	d.log.Error("event storage failed")
+func (d *daemon) storageGap(err error) {
+	d.log.Error("event storage failed", "err", err)
 	data, _ := json.Marshal(rpc.GapData{Reason: "store"})
 	d.hub.Publish(rpc.Event{Type: rpc.EventGap, Time: time.Now().UTC().Format(time.RFC3339), Data: data})
 }

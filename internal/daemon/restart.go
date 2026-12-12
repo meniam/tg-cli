@@ -3,8 +3,11 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
+
+	"tg-cli/internal/redact"
 )
 
 // clientRun owns one invocation of Telegram.Run. A stopped client cannot be
@@ -102,27 +105,49 @@ func replaceClient(ctx context.Context, gate *telegramAdmission, old *clientRun,
 // completion notification. A completion from a deliberately stopped run must
 // not be mistaken for an unexpected daemon failure.
 type clientSupervisor struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	gate       *telegramAdmission
-	factory    func(context.Context) (Telegram, error)
-	prepare    func(Telegram)
-	ignoreExit func() bool
-	onFailure  func() bool
-	onReady    func()
-	onReplaced func()
-	grace      time.Duration
-	current    *clientRun
-	initial    *clientRun
-	active     Telegram
-	changed    chan struct{}
-	restarting bool
-	restarts   clientRestarter
-	watchers   sync.WaitGroup
+	mu                   sync.Mutex
+	ctx                  context.Context
+	gate                 *telegramAdmission
+	factory              func(context.Context) (Telegram, error)
+	prepare              func(Telegram)
+	ignoreExit           func() bool
+	onFailure            func() bool
+	onReady              func()
+	onReplaced           func()
+	grace                time.Duration
+	current              *clientRun
+	initial              *clientRun
+	active               Telegram
+	changed              chan struct{}
+	restarting           bool
+	restarts             clientRestarter
+	watchers             sync.WaitGroup
+	log                  *slog.Logger
+	baseDelay, maxDelay  time.Duration
+	failures, recoveries int
+	recovering           bool
 }
 
-func newClientSupervisor(ctx context.Context, gate *telegramAdmission, initial Telegram, factory func(context.Context) (Telegram, error), prepare func(Telegram), ignoreExit func() bool, onFailure func() bool, onReady func(), grace time.Duration) *clientSupervisor {
+type supervisorOptions struct {
+	log                 *slog.Logger
+	baseDelay, maxDelay time.Duration
+}
+
+func newClientSupervisor(ctx context.Context, gate *telegramAdmission, initial Telegram, factory func(context.Context) (Telegram, error), prepare func(Telegram), ignoreExit func() bool, onFailure func() bool, onReady func(), grace time.Duration, options ...supervisorOptions) *clientSupervisor {
 	s := &clientSupervisor{ctx: ctx, gate: gate, factory: factory, prepare: prepare, ignoreExit: ignoreExit, onFailure: onFailure, onReady: onReady, grace: grace, active: initial, changed: make(chan struct{})}
+	s.log = slog.New(slog.DiscardHandler)
+	s.baseDelay, s.maxDelay = 5*time.Second, 5*time.Minute
+	if len(options) > 0 {
+		if options[0].log != nil {
+			s.log = options[0].log
+		}
+		if options[0].baseDelay > 0 {
+			s.baseDelay = options[0].baseDelay
+		}
+		if options[0].maxDelay > 0 {
+			s.maxDelay = options[0].maxDelay
+		}
+	}
 	s.current = startClientRun(ctx, initial)
 	s.initial = s.current
 	s.watch(s.current)
@@ -130,23 +155,21 @@ func newClientSupervisor(ctx context.Context, gate *telegramAdmission, initial T
 }
 
 func (s *clientSupervisor) watch(run *clientRun) {
-	if s.onReady != nil {
-		s.watchers.Add(1)
-		go func() {
-			defer s.watchers.Done()
+	s.watchers.Add(1)
+	go func() {
+		defer s.watchers.Done()
+		select {
+		case <-run.client.Ready():
+			s.ready(run)
+		case <-run.done:
 			select {
 			case <-run.client.Ready():
-				s.onReady()
-			case <-run.done:
-				select {
-				case <-run.client.Ready():
-					s.onReady()
-				default:
-				}
-			case <-s.ctx.Done():
+				s.ready(run)
+			default:
 			}
-		}()
-	}
+		case <-s.ctx.Done():
+		}
+	}()
 	s.watchers.Add(1)
 	go func() {
 		defer s.watchers.Done()
@@ -159,15 +182,92 @@ func (s *clientSupervisor) watch(run *clientRun) {
 		if run == s.initial && run.err != nil && !errors.Is(run.err, context.Canceled) && s.onFailure != nil && s.onFailure() {
 			return
 		}
-		// The RPC server remains available after an unexpected client exit.
-		// Keep the gate closed until an explicit replacement succeeds.
+		s.log.Warn("telegram client stopped", "err", safeClientError(run.err))
+		// Keep the gate closed until a replacement succeeds.
 		s.gate.block()
 		s.current = nil
 		s.active = nil
 		close(s.changed)
 		s.changed = make(chan struct{})
+		s.scheduleRecoveryLocked()
 	}()
 }
+
+func (s *clientSupervisor) ready(run *clientRun) {
+	s.mu.Lock()
+	if s.current == run {
+		s.failures = 0
+	}
+	s.mu.Unlock()
+	if s.onReady != nil {
+		s.onReady()
+	}
+}
+
+// scheduleRecoveryLocked is called with s.mu held.
+func (s *clientSupervisor) scheduleRecoveryLocked() {
+	if s.recovering || s.factory == nil {
+		return
+	}
+	s.recovering = true
+	s.watchers.Add(1)
+	go s.recoverClient()
+}
+
+func (s *clientSupervisor) recoverClient() {
+	defer s.watchers.Done()
+	defer func() {
+		s.mu.Lock()
+		s.recovering = false
+		// A replacement can fail before this loop has returned.
+		if s.current == nil && s.ctx.Err() == nil && (s.ignoreExit == nil || !s.ignoreExit()) {
+			s.scheduleRecoveryLocked()
+		}
+		s.mu.Unlock()
+	}()
+	for {
+		s.mu.Lock()
+		delay := s.baseDelay
+		for i := 0; i < s.failures && delay < s.maxDelay; i++ {
+			if delay > s.maxDelay/2 {
+				delay = s.maxDelay
+			} else {
+				delay *= 2
+			}
+		}
+		if delay > s.maxDelay {
+			delay = s.maxDelay
+		}
+		s.failures++
+		attempt := s.failures
+		s.mu.Unlock()
+		timer := time.NewTimer(delay)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		s.mu.Lock()
+		stop := s.ctx.Err() != nil || (s.ignoreExit != nil && s.ignoreExit()) || s.current != nil
+		s.mu.Unlock()
+		if stop {
+			return
+		}
+		err := s.restart(s.ctx)
+		if err != nil {
+			s.log.Warn("telegram client restart", "attempt", attempt, "err", err)
+			continue
+		}
+		s.mu.Lock()
+		s.recoveries++
+		s.mu.Unlock()
+		s.log.Info("telegram client restart", "attempt", attempt, "err", nil)
+		return
+	}
+}
+
+func (s *clientSupervisor) recoveryCount() int { s.mu.Lock(); defer s.mu.Unlock(); return s.recoveries }
 
 func (s *clientSupervisor) restart(ctx context.Context) error {
 	return s.restarts.do(ctx, func() error {
@@ -266,4 +366,11 @@ func (s *clientSupervisor) offline() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current == nil && !s.restarting
+}
+
+func safeClientError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redact.Text(err.Error())
 }
