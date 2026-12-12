@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -57,6 +58,8 @@ func TestOwnerStateSnapshots(t *testing.T) {
 	if _, err = db.DialogState(ctx, 2, filter); err != ErrNotFound {
 		t.Fatal(err)
 	}
+	// The timestamp includes the same digits as the synthetic session hash.
+	setClock(db, 1797112342)
 	if err = db.ReplaceSessions(ctx, rpc.SessionsResult{AuthorizationTTLDays: 30, Sessions: []rpc.Session{{Hash: 123, DeviceModel: "test"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -64,9 +67,17 @@ func TestOwnerStateSnapshots(t *testing.T) {
 	if err != nil || len(ss.Sessions) != 1 || ss.Sessions[0].Hash != 123 || ss.AuthorizationTTLDays != 30 {
 		t.Fatalf("sessions=%+v %v", ss, err)
 	}
-	b, _ := json.Marshal(ss)
-	if strings.Contains(string(b), "123") {
-		t.Fatalf("hash leaked: %s", b)
+	b, err := json.Marshal(ss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss.Sessions[0].Hash = 0
+	withoutHash, err := json.Marshal(ss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b, withoutHash) || bytes.Contains(bytes.ToLower(b), []byte(`"hash":`)) {
+		t.Fatal("session hash exposed in JSON")
 	}
 	if err = db.ReplaceSessions(ctx, rpc.SessionsResult{AuthorizationTTLDays: 7}); err != nil {
 		t.Fatal(err)

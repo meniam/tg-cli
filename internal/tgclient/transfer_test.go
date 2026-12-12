@@ -481,7 +481,7 @@ func TestFilePoolUsesConfiguredResolver(t *testing.T) {
 			return next.Invoke(ctx, in, out)
 		}
 	})
-	client := telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, telegram.Options{DC: 2, DCList: dcs.List{Options: options}, Resolver: resolver, PublicKeys: cl.Keys(), SessionStorage: &session.StorageMemory{}, NoUpdates: true, Middlewares: []telegram.Middleware{mw}, FilePoolSize: 4})
+	client := telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, telegram.Options{DC: 2, DCList: dcs.List{Options: options}, Resolver: resolver, PublicKeys: cl.Keys(), SessionStorage: &session.StorageMemory{}, NoUpdates: true, Middlewares: []telegram.Middleware{mw}, FilePoolSize: filePoolSize, FileConnRequests: fileConnRequests})
 	err := client.Run(ctx, func(ctx context.Context) error {
 		api, err := newTransfers().fileAPI(ctx, client, 2, 30*time.Second)
 		if err != nil {

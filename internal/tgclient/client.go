@@ -20,6 +20,12 @@ import (
 	"tg-cli/internal/throttle"
 )
 
+// Match the eight in-flight file permits with two multiplexed connections per DC.
+const (
+	filePoolSize     = 2
+	fileConnRequests = 4
+)
+
 // Config is what the client needs to connect.
 type Config struct {
 	Log     *slog.Logger
@@ -99,7 +105,8 @@ func NewWithNetwork(cfg Config) (*Client, error) {
 	options := telegram.Options{
 		Logger:                 c.log,
 		Resolver:               resolver,
-		FilePoolSize:           4,
+		FilePoolSize:           filePoolSize,
+		FileConnRequests:       fileConnRequests,
 		OnConnectionStateEvent: c.connection.update,
 		SessionStorage:         c.sessionStorage,
 		OnAuthLost: func(_ context.Context, err error) error {

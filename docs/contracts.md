@@ -142,7 +142,8 @@ Telegram responds.
 `message download` checks the owner's `downloads` roots and the output directory
 before accessing Telegram. It reads fresh message metadata and refuses protected
 content. It accepts up to 20 IDs, 100 MiB per file and 500 MiB per call. File
-parts use a FileDC pool (four connections per DC), a shared per-DC download window
+parts use a FileDC pool (two connections per DC, up to four concurrent requests
+per connection), a shared per-DC download window
 that starts at four and can grow to eight, and at most two total transfers per
 Daemon. A file has five download workers. Parts write by offset through
 `os.Root` to a mode-0600 temporary name; the expected byte range must be complete

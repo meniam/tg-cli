@@ -496,7 +496,12 @@ func TestAudit04_SocketPathOfMaxSocketPathBinds(t *testing.T) {
 func TestPingStatusShutdown(t *testing.T) {
 	fake := newFake()
 	r := start(t, fake, shortTempDir(t))
-
+	// The socket may start accepting requests before the fake client runs.
+	select {
+	case <-fake.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake Telegram client did not start")
+	}
 	var pong rpc.PingResult
 	if err := r.client.Call(ctxTimeout(t), rpc.MethodPing, nil, &pong); err != nil || !pong.Pong {
 		t.Fatalf("ping: %v %+v", err, pong)
