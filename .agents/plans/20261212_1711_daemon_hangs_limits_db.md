@@ -199,8 +199,8 @@ Out of scope (с причиной):
 - Сценарий A: две команды статистики получают `STATS_MIGRATE` в неавторизованный DC, обе держат оба permit (параллелизм 2), их `exportAuthorization` ждёт permit; всё ждёт до `MigrationTimeout` 15 с, остальные запросы аккаунта стоят.
 - Сценарий B: `importAuthorization` получает `FLOOD_WAIT_120`; пауза аккаунта не ставится, параллельные команды продолжают слать запросы; import может уйти во время уже действующей паузы.
 - Исправление:
-  - [ ] Подключить `telegram.Options.OnTransfer` (gotd `options.go:212`) в `internal/tgclient/client.go:108`: обработчик помечает контекст `withTransfer(ctx)`; middleware для помеченного контекста не берёт concurrency permit (токен общего бакета и пауза аккаунта остаются), потому что внешний вызов уже держит permit.
-  - [ ] Тот же обработчик перед `fn(ctx)` ждёт паузу аккаунта (`limiter.WaitGate(ctx)`, новый метод: ждёт `pausedUntil`, токен общего бакета) и после `fn` разбирает ошибку: `FLOOD_WAIT_X` ставит `limiter.Pause`.
+  - [x] Подключить `telegram.Options.OnTransfer` (gotd `options.go:212`) в `internal/tgclient/client.go:108`: обработчик помечает контекст `withTransfer(ctx)`; middleware для помеченного контекста не берёт concurrency permit (токен общего бакета и пауза аккаунта остаются), потому что внешний вызов уже держит permit.
+  - [x] Тот же обработчик перед `fn(ctx)` ждёт паузу аккаунта (`limiter.WaitGate(ctx)`, новый метод: ждёт `pausedUntil`, токен общего бакета) и после `fn` разбирает ошибку: `FLOOD_WAIT_X` ставит `limiter.Pause`.
 - Тест (падает до правки): `internal/tgclient/transfer_auth_test.go` `TestTwoStatsMigrateDoNotDeadlock`: fake invoker, который на первый вызов отвечает `STATS_MIGRATE_2`, клиент с production middleware и `Concurrency=2`; две параллельные команды завершаются за 1 с. До правки ждут `MigrationTimeout`. Второй тест `TestImportFloodWaitPausesAccount`: import отвечает `FLOOD_WAIT_120`, следующий обычный запрос получает `flood_wait` с остатком.
 - Контракт: `docs/contracts.md:11` получает строку: передача авторизации проходит общий gate без отдельного слота.
 
@@ -209,9 +209,9 @@ Out of scope (с причиной):
 - Где: `internal/tgclient/throttle.go:17–49` (`classifyRequest` не смотрит на `len(ID)` и `len(MultiMedia)`), `internal/tgclient/batch_write.go:23`, `batch_write.go:30` (пачки по 100), `internal/tgclient/scheduled.go:98`.
 - Сценарий: `message forward` 1000 ID в группу уходит 10 пачками за ~45 с, первая пачка выпускает 100 сообщений за один токен; собственный лимит 12 сообщений в минуту в группу превышен на порядки.
 - Исправление по варианту Q2 (рекомендация A):
-  - [ ] `classifyRequest` возвращает вес: `len(ID)` для `messages.forwardMessages`, `len(ID)` для `messages.sendScheduledMessages`, `len(MultiMedia)` для `messages.sendMultiMedia`, 1 для остальных.
-  - [ ] `Limiter.Acquire` принимает вес и расходует столько токенов бакета чата; burst не растёт; ожидание считается от недостающих токенов.
-  - [ ] Размер пачки в `batch_write.go` и `scheduled.go` остаётся 100; RPC-таймаут методов `message.forward` и `message.scheduled.send_now` поднимается так, чтобы пачка из 100 сообщений в группу успевала (100 / 12 в минуту ≈ 8,3 мин), или по варианту Q2 B пачка режется до числа доступных токенов.
+  - [x] `classifyRequest` возвращает вес: `len(ID)` для `messages.forwardMessages`, `len(ID)` для `messages.sendScheduledMessages`, `len(MultiMedia)` для `messages.sendMultiMedia`, 1 для остальных.
+  - [x] `Limiter.Acquire` принимает вес и расходует столько токенов бакета чата; burst не растёт; ожидание считается от недостающих токенов.
+  - [x] Размер пачки в `batch_write.go` и `scheduled.go` остаётся 100; RPC-таймаут методов `message.forward` и `message.scheduled.send_now` поднимается так, чтобы пачка из 100 сообщений в группу успевала (100 / 12 в минуту ≈ 8,3 мин), или по варианту Q2 B пачка режется до числа доступных токенов.
 - Тест: `internal/throttle/throttle_test.go` `TestWeightedSendWaitsForEveryMessage` на fake clock: вес 10 в групповой бакет ждёт 45 с (9 токенов по 5 с). До правки ждёт 0.
 - Контракт и решение: `docs/contracts.md:7`, `:11`; решение `20261114_0310` получает запись `revises` (см. «Записи журналов»).
 
@@ -220,7 +220,7 @@ Out of scope (с причиной):
 - Где: `internal/tgclient/transfer.go:79–100` (цикл `for` без счётчика).
 - Сценарий: постоянный `FLOOD_WAIT_1` на части файла держит слот передачи до таймаута RPC (600 с у download); две такие передачи занимают оба слота.
 - Исправление:
-  - [ ] Не больше 5 повторов и не больше `2 * autoWait` суммарного ожидания на одну часть; дальше возвращается последний `flood_wait` (код 6).
+  - [x] Не больше 5 повторов и не больше `2 * autoWait` суммарного ожидания на одну часть; дальше возвращается последний `flood_wait` (код 6).
 - Тест: `internal/tgclient/transfer_test.go` `TestFilePartFloodRetriesAreBounded`: fake invoker всегда отвечает `FLOOD_WAIT_1`; вызов возвращает ошибку после 5 повторов. До правки висит до отмены контекста теста.
 
 ### T4 (P2). Downloader бесконечно повторяет `TIMEOUT` и блокирует voice worker
@@ -228,7 +228,7 @@ Out of scope (с причиной):
 - Где: gotd `telegram/downloader/reader.go:124–135` и `verifier.go:128–135` (повтор `isRetryableTimeout` без предела и паузы), `retry.go:36`; путь проекта `internal/tgclient/download.go:124`, `transfer.go:80`; голосовая задача `internal/daemon/voice_job.go:242` (контекст без дедлайна).
 - Сценарий: `upload.getFile` стабильно отвечает `TIMEOUT`; `DownloadToFile` не возвращается, единственный voice worker занят, повторы 10/60/300 с из контракта не наступают.
 - Исправление:
-  - [ ] `fileInvoker.Invoke` считает `TIMEOUT` одного запроса: после 3 подряд он возвращает `rpc.NewError(rpc.CodeTelegram, "file part timed out")`, ошибку, которую `isRetryableTimeout` не узнаёт; между повторами пауза 1 с, 2 с с учётом контекста.
+  - [x] `fileInvoker.Invoke` считает `TIMEOUT` одного запроса: после 3 подряд он возвращает `rpc.NewError(rpc.CodeTelegram, "file part timed out")`, ошибку, которую `isRetryableTimeout` не узнаёт; между повторами пауза 1 с, 2 с с учётом контекста.
 - Тест: `TestFilePartTimeoutIsBounded`: fake invoker всегда отвечает `TIMEOUT`, `Parallel` возвращает ошибку за 3 повтора. До правки висит.
 
 ### T5 (P1, ждёт Q3). Автоповтор `contacts.resolvePhone` обходит лимит 3 с и 20 в сутки
@@ -236,7 +236,7 @@ Out of scope (с причиной):
 - Где: `internal/daemon/users.go:189–193` (`phoneLimit.take` один раз), `internal/tgclient/phone_read.go:24`, `internal/tgclient/throttle.go:159–164` (повтор общего класса после `FLOOD_WAIT ≤ 10 с`).
 - Сценарий: `user profile <phone>` получает `FLOOD_WAIT_1`, через 1 с уходит второй `resolvePhone`; интервал 3 с нарушен, счётчик суток видит один вызов из двух.
 - Исправление по Q3 (рекомендация A):
-  - [ ] Middleware не повторяет `*tg.ContactsResolvePhoneRequest` (как запись: добавить в список без повтора, отдельно от `writeRequest`, чтобы не менять класс безопасности); `FLOOD_WAIT` возвращается вызывающему с `retry_after_seconds`.
+  - [x] Middleware не повторяет `*tg.ContactsResolvePhoneRequest` (как запись: добавить в список без повтора, отдельно от `writeRequest`, чтобы не менять класс безопасности); `FLOOD_WAIT` возвращается вызывающему с `retry_after_seconds`.
 - Тест: `internal/tgclient/throttle_test.go` `TestResolvePhoneIsNotRetried`: fake invoker отвечает `FLOOD_WAIT_1`, invoker вызван ровно один раз. До правки два.
 
 ### T6 (P2). Файловая очередь не даёт быстрый отказ при длинной фоновой паузе
@@ -244,8 +244,8 @@ Out of scope (с причиной):
 - Где: `internal/throttle/files.go:34–84` (`acquireFile` без `backgroundFloodError`), `files.go:86–110` (`runFiles` ждёт `pausedUntil`), `internal/tgclient/throttle.go:125–126` (все части файла помечены фоном).
 - Сценарий: ручной `message download` ждёт часть, history sync получает `FLOOD_WAIT_3600`; вместо exit 6 сразу команда ждёт 600 с и падает по таймауту, держа слот передачи.
 - Исправление:
-  - [ ] Middleware не перезаписывает метку: часть файла получает фон только если контекст вызова уже фоновый (`throttle.IsBackground(ctx)`; голосовой worker и индексатор превью ставят метку сами).
-  - [ ] `acquireFile` и `runFiles` для нефонового ожидающего применяют `backgroundFloodError` при входе и в очереди, как обычный `Acquire`.
+  - [x] Middleware не перезаписывает метку: часть файла получает фон только если контекст вызова уже фоновый (`throttle.IsBackground(ctx)`; голосовой worker и индексатор превью ставят метку сами).
+  - [x] `acquireFile` и `runFiles` для нефонового ожидающего применяют `backgroundFloodError` при входе и в очереди, как обычный `Acquire`.
 - Тест: `internal/throttle/files_test.go` `TestManualFilePartFailsFastDuringBackgroundFlood` на fake clock: фоновая пауза 3600 с, ручная часть получает `FloodWaitError` сразу. До правки ждёт.
 - Проверить: голосовой worker (`internal/daemon/voice_job.go`) и превью web ставят `throttle.WithBackground` до `DownloadToFile`; если нет, T6 ставит метку в `internal/tgclient/download.go` `DownloadToFile` (это файл S2).
 
@@ -254,7 +254,7 @@ Out of scope (с причиной):
 - Где: `internal/throttle/throttle.go:405–445` (смотрит только `(*queue)[0]`).
 - Сценарий: вторая отправка в ту же группу ждёт токен 5 с (или 300 с при `TG_CLI_THROTTLE_PERCENT=1`); `getDialogs` и `getDifference` стоят за ней.
 - Исправление по Q1 (рекомендация B):
-  - [ ] `run` выбирает первого ожидающего, у которого нет задержки бакета чата; порядок внутри одного `peer` сохраняется (ожидающий не обгоняет более ранний того же `peer`); общий бакет, пауза и параллелизм по-прежнему FIFO.
+  - [x] `run` выбирает первого ожидающего, у которого нет задержки бакета чата; порядок внутри одного `peer` сохраняется (ожидающий не обгоняет более ранний того же `peer`); общий бакет, пауза и параллелизм по-прежнему FIFO.
 - Тест: `TestPeerWaitDoesNotBlockGeneral`: отправка в группу без токена, следом обычный запрос; обычный проходит сразу. До правки ждёт 5 с.
 
 ## Поток S3. Фоновые рабочие Daemon
