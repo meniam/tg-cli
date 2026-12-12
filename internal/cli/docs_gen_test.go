@@ -50,6 +50,16 @@ func exitCodeTable(root *cobra.Command, specs map[*cobra.Command]commandSpec) st
 	return "| Code | Name | Meaning |\n| --- | --- | --- |\n" + strings.Join(rows, "\n")
 }
 
+func dangerousCommands(root *cobra.Command, specs map[*cobra.Command]commandSpec) string {
+	var lines []string
+	for _, cmd := range schemaDocFor(root, specs).Commands {
+		if cmd.Dangerous {
+			lines = append(lines, "- `tg "+cmd.Path+"`")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func generatedBlock(content, open, close, table string) (string, error) {
 	start := strings.Index(content, open)
 	if start < 0 {
@@ -94,6 +104,7 @@ func TestDocsGenerated(t *testing.T) {
 	blocks["docs/cli/overview.md"] = append(blocks["docs/cli/overview.md"],
 		block{"global flags", "<!-- schema:global-flags -->", "<!-- /schema:global-flags -->", flagTable(root.PersistentFlags())},
 		block{"exit codes", "<!-- schema:exit-codes -->", "<!-- /schema:exit-codes -->", exitCodeTable(root, a.specs)},
+		block{"dangerous commands", "<!-- schema:dangerous -->", "<!-- /schema:dangerous -->", dangerousCommands(root, a.specs)},
 	)
 	var files []string
 	for file := range blocks {
@@ -153,5 +164,37 @@ func TestDocsGeneratedFormatting(t *testing.T) {
 	}
 	if got := flagTable(pflag.NewFlagSet("empty", pflag.ContinueOnError)); got != "No command flags." {
 		t.Errorf("empty flag table = %q", got)
+	}
+}
+
+func TestDocsDangerousCommandsMatchSchema(t *testing.T) {
+	a, root := annotatedApp()
+	raw, err := os.ReadFile(filepath.Join(docsRoot(t), "docs/cli/overview.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	start := strings.Index(text, "<!-- schema:dangerous -->")
+	end := strings.Index(text, "<!-- /schema:dangerous -->")
+	if start < 0 || end < start {
+		t.Fatal("missing dangerous commands block")
+	}
+	block := text[start:end]
+	var got []string
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(line, "- `tg ") && strings.HasSuffix(line, "`") {
+			got = append(got, strings.TrimSuffix(strings.TrimPrefix(line, "- `tg "), "`"))
+		}
+	}
+	var want []string
+	for _, cmd := range schemaDocFor(root, a.specs).Commands {
+		if cmd.Dangerous {
+			want = append(want, cmd.Path)
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("dangerous commands: got %v want %v", got, want)
 	}
 }

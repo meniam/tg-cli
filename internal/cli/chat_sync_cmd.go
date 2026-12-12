@@ -15,7 +15,10 @@ func (a *app) chatSyncCommand() *cobra.Command {
 	start := a.annotate(&cobra.Command{
 		Use: "start <chat>", Short: "Start or resume a background history load",
 		Long: "Start loading one chat's history in the daemon. The command returns immediately.\n" +
-			"Without a depth flag the load goes back to the first message. --messages, --days,\n" +
+			"Without a depth flag the load reaches the first message or the history_limit.\n" +
+			"The defaults are since 2022-02-02 and 200000 messages. complete means the\n" +
+			"beginning or limit was reached; first_message_date is set only at the beginning.\n" +
+			"--messages, --days,\n" +
 			"--months and --since stop it earlier, at a page boundary; such a load never marks\n" +
 			"the chat complete, and the next load goes on from the oldest saved message.\n" +
 			"Use chat sync status to check progress. Put -- before a negative chat id.",

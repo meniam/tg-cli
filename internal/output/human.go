@@ -58,7 +58,7 @@ func HumanWithUntrusted(w io.Writer, v any, paths []string) error {
 			return err
 		}
 	}
-	_, err = io.WriteString(w, b.String())
+	_, err = io.WriteString(w, escapeHumanControls(b.String()))
 	return err
 }
 
@@ -74,7 +74,7 @@ func writeHuman(b *strings.Builder, v any, depth int, path string, untrusted map
 		width := keyWidth(t)
 		for _, f := range t {
 			fieldPath := joinHumanPath(path, f.key)
-			if text, ok := f.value.(string); ok && untrusted[fieldPath] {
+			if text, ok := f.value.(string); ok && hasUntrustedAncestor(fieldPath, untrusted) {
 				fmt.Fprintf(b, "%s%s:\n", indent, pad(f.key, width))
 				frameText(b, text)
 				*framed = true
@@ -102,14 +102,14 @@ func writeHumanList(b *strings.Builder, items []any, depth int, path string, unt
 		fmt.Fprintf(b, "%s(nothing)\n", indent)
 		return
 	}
-	if !hasUntrustedChild(path, untrusted) {
+	if !hasUntrustedChild(path, untrusted) && !hasUntrustedAncestor(path, untrusted) {
 		if keys, rows, ok := tableOf(items); ok {
 			writeTable(b, indent, keys, rows)
 			return
 		}
 	}
 	for _, item := range items {
-		if text, ok := item.(string); ok && untrusted[path] {
+		if text, ok := item.(string); ok && hasUntrustedAncestor(path, untrusted) {
 			fmt.Fprintf(b, "%s-\n", indent)
 			frameText(b, text)
 			*framed = true
@@ -138,6 +138,30 @@ func hasUntrustedChild(path string, untrusted map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+func hasUntrustedAncestor(path string, untrusted map[string]bool) bool {
+	for marked := range untrusted {
+		if path == marked || strings.HasPrefix(path, marked+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func escapeHumanControls(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		switch {
+		case r < 0x20 && r != '\n' && r != '\t', r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r >= 0x80 && r <= 0x9f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func frameText(b *strings.Builder, text string) {

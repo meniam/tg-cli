@@ -68,6 +68,8 @@ type ErrorBody struct {
 	TrialRemains      *int   `json:"trial_remains,omitempty"`
 	TrialResetsAt     string `json:"trial_resets_at,omitempty"`
 	RetryAfterSeconds *int   `json:"retry_after_seconds,omitempty"`
+	Saved             *int   `json:"saved,omitempty"`
+	WillDelete        *int   `json:"will_delete,omitempty"`
 }
 
 type failure struct {
@@ -106,6 +108,14 @@ func FailureDataWithDetails(code, message string, milliseconds int64, data map[s
 	if n, ok := data["retry_after_seconds"].(float64); ok {
 		v := int(n)
 		body.RetryAfterSeconds = &v
+	}
+	if n, ok := data["saved"].(float64); ok {
+		v := int(n)
+		body.Saved = &v
+	}
+	if n, ok := data["will_delete"].(float64); ok {
+		v := int(n)
+		body.WillDelete = &v
 	}
 	return failure{OK: false, Error: body, ThrottledMS: milliseconds}
 }

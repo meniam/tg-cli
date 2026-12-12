@@ -46,7 +46,7 @@ func (a *app) messageDownload(cmd *cobra.Command, args []string) error {
 	if err := a.callOne(cmd, rpc.MethodMessageDownload, rpc.DownloadParams{Chat: chat, IDs: ids, Output: dir, DryRun: dry}, &res); err != nil {
 		return err
 	}
-	if err := emitList(a, cmd, settings, res, res.Files, ""); err != nil {
+	if err := emitList(a, cmd, settings, &res, res.Files, ""); err != nil {
 		return err
 	}
 	if res.Partial {

@@ -735,7 +735,7 @@ A depth flag limits the pass itself. `--since`, `--days` and `--months` stop at 
 
 A manual start has priority over the scheduled load (see [background_sync in `daemon status`](daemon-and-auth.md#tg-daemon-status)): when it queues a job for an incomplete chat or a gap, the Daemon cancels background jobs, queued or running. A running catchup continues before the manual job. The pages the scheduled job saved stay, catchup jobs are not cancelled, and the scheduler does not start a new run while any job is active. A manual job pauses 2 seconds between pages; a scheduled job pauses a random 2 to 8 seconds by default.
 
-**Depth.** Without a depth flag the load goes back to the first message. One of `--messages`, `--days`, `--months` and `--since` stops it earlier, at a page boundary (a page is 100 messages):
+**Depth.** Without a depth flag the load goes back to the first message or the configured `history_limit` (defaults: `since = 2022-02-02`, `messages = 200000`). `complete: true` means it reached the beginning or the limit; `first_message_date` is set only when it reached the beginning. One of `--messages`, `--days`, `--months` and `--since` stops it earlier, at a page boundary (a page is 100 messages):
 
 - Without a gap, `--messages N` stops once the chat holds at least N saved messages, counting the ones saved already. For a chat with a gap, it counts messages loaded by this job as described above.
 - `--days N` and `--months N` stop once the oldest saved message is older than N days or N calendar months. The command turns them into a time at the moment of the call.
