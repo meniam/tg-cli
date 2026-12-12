@@ -127,3 +127,77 @@ func TestSubscribedClientDoesNotAffectOtherCalls(t *testing.T) {
 		t.Fatal("stream did not stop")
 	}
 }
+
+func TestSlowSubscriberDoesNotBlockReader(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	client := NewClient(clientConn)
+	defer client.Close()
+	defer serverConn.Close()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	subscriptionDone := make(chan error, 1)
+	go func() {
+		_, err := client.Subscribe(context.Background(), SubscribeParams{}, func(Event) error { close(entered); <-release; return nil })
+		subscriptionDone <- err
+	}()
+	reader := newFrameReader(serverConn)
+	line, err := reader.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req Request
+	if err = json.Unmarshal(line, &req); err != nil {
+		t.Fatal(err)
+	}
+	writer := &frameWriter{w: serverConn}
+	if err = writer.write(Response{JSONRPC: Version, ID: req.ID, Result: json.RawMessage(`{"subscription_id":"s","cursor":"0.0.0.0"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	event := Event{ID: "1.0.0.0", Type: EventMessageNew}
+	params, _ := json.Marshal(event)
+	if err = writer.write(Request{JSONRPC: Version, Method: MethodEvent, Params: params}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("handler not entered")
+	}
+	callDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		callDone <- client.Call(ctx, "ping", nil, nil)
+	}()
+	if _, err = reader.next(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for i := 0; i < SubscriberQueueSize+1; i++ {
+			if writer.write(Request{JSONRPC: Version, Method: MethodEvent, Params: params}) != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case err = <-callDone:
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call blocked: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("call blocked")
+	}
+	close(release)
+	select {
+	case err = <-subscriptionDone:
+		var lag *LaggedError
+		if !errors.As(err, &lag) {
+			t.Fatalf("subscription: %v", err)
+		}
+		if lag.Cursor != event.ID {
+			t.Fatalf("cursor = %q, want %q", lag.Cursor, event.ID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscription did not stop")
+	}
+}
