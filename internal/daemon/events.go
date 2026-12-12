@@ -135,6 +135,9 @@ func (d *daemon) handleEventLocked(event rpc.Event) {
 						grouped[chat] = append(grouped[chat], messageID)
 					}
 				}
+				if policy.Enabled() && len(unknown) > 0 {
+					return
+				}
 				if len(deleteChats) == 1 && len(unknown) == 0 {
 					event.ChatID = &deleteChats[0]
 				} else {
