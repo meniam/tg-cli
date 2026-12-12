@@ -13,10 +13,11 @@ import (
 // clientRun owns one invocation of Telegram.Run. A stopped client cannot be
 // started again; done closes only after Run and its cleanup have returned.
 type clientRun struct {
-	client Telegram
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	client   Telegram
+	cancel   context.CancelFunc
+	done     chan struct{}
+	err      error
+	recovery bool
 }
 
 func startClientRun(ctx context.Context, client Telegram) *clientRun {
@@ -124,6 +125,7 @@ type clientSupervisor struct {
 	watchers             sync.WaitGroup
 	log                  *slog.Logger
 	baseDelay, maxDelay  time.Duration
+	stableRun            time.Duration
 	failures, recoveries int
 	recovering           bool
 }
@@ -131,12 +133,14 @@ type clientSupervisor struct {
 type supervisorOptions struct {
 	log                 *slog.Logger
 	baseDelay, maxDelay time.Duration
+	stableRun           time.Duration
 }
 
 func newClientSupervisor(ctx context.Context, gate *telegramAdmission, initial Telegram, factory func(context.Context) (Telegram, error), prepare func(Telegram), ignoreExit func() bool, onFailure func() bool, onReady func(), grace time.Duration, options ...supervisorOptions) *clientSupervisor {
 	s := &clientSupervisor{ctx: ctx, gate: gate, factory: factory, prepare: prepare, ignoreExit: ignoreExit, onFailure: onFailure, onReady: onReady, grace: grace, active: initial, changed: make(chan struct{})}
 	s.log = slog.New(slog.DiscardHandler)
 	s.baseDelay, s.maxDelay = 5*time.Second, 5*time.Minute
+	s.stableRun = 60 * time.Second
 	if len(options) > 0 {
 		if options[0].log != nil {
 			s.log = options[0].log
@@ -146,6 +150,9 @@ func newClientSupervisor(ctx context.Context, gate *telegramAdmission, initial T
 		}
 		if options[0].maxDelay > 0 {
 			s.maxDelay = options[0].maxDelay
+		}
+		if options[0].stableRun > 0 {
+			s.stableRun = options[0].stableRun
 		}
 	}
 	s.current = startClientRun(ctx, initial)
@@ -161,6 +168,18 @@ func (s *clientSupervisor) watch(run *clientRun) {
 		select {
 		case <-run.client.Ready():
 			s.ready(run)
+			timer := time.NewTimer(s.stableRun)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				s.mu.Lock()
+				if s.current == run {
+					s.failures = 0
+				}
+				s.mu.Unlock()
+			case <-run.done:
+			case <-s.ctx.Done():
+			}
 		case <-run.done:
 			select {
 			case <-run.client.Ready():
@@ -195,8 +214,8 @@ func (s *clientSupervisor) watch(run *clientRun) {
 
 func (s *clientSupervisor) ready(run *clientRun) {
 	s.mu.Lock()
-	if s.current == run {
-		s.failures = 0
+	if run.recovery {
+		s.recoveries++
 	}
 	s.mu.Unlock()
 	if s.onReady != nil {
@@ -254,14 +273,11 @@ func (s *clientSupervisor) recoverClient() {
 		if stop {
 			return
 		}
-		err := s.restart(s.ctx)
+		err := s.restart(s.ctx, true)
 		if err != nil {
 			s.log.Warn("telegram client restart", "attempt", attempt, "err", err)
 			continue
 		}
-		s.mu.Lock()
-		s.recoveries++
-		s.mu.Unlock()
 		s.log.Info("telegram client restart", "attempt", attempt, "err", nil)
 		return
 	}
@@ -269,13 +285,16 @@ func (s *clientSupervisor) recoverClient() {
 
 func (s *clientSupervisor) recoveryCount() int { s.mu.Lock(); defer s.mu.Unlock(); return s.recoveries }
 
-func (s *clientSupervisor) restart(ctx context.Context) error {
+func (s *clientSupervisor) restart(ctx context.Context, recovery ...bool) error {
 	return s.restarts.do(ctx, func() error {
 		s.mu.Lock()
 		s.restarting = true
 		old := s.current
 		s.mu.Unlock()
 		next, err := replaceClient(s.ctx, s.gate, old, s.grace, s.factory, s.prepare)
+		if next != nil && len(recovery) > 0 {
+			next.recovery = recovery[0]
+		}
 		s.mu.Lock()
 		s.current = next
 		if next == nil {
