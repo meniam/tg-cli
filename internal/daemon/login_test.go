@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tg-cli/internal/rpc"
@@ -73,4 +74,21 @@ func TestLoginReleasesClientBeforeAuthorizationCallback(t *testing.T) {
 	if err := audit05Recv(t, callback, "drain result"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestLoginStartOfflineAfterConnectionWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newLoginManager(context.Background(), newFake())
+		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := m.start(ctx, "+123")
+		var rpcErr *rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != rpc.CodeOffline {
+			t.Fatalf("error = %v, elapsed = %v", err, time.Since(start))
+		}
+		if time.Since(start) != connectionWait {
+			t.Fatalf("elapsed = %v", time.Since(start))
+		}
+	})
 }

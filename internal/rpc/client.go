@@ -84,6 +84,9 @@ func (c *Client) readLoop() {
 				case c.events <- event:
 				case <-c.closed:
 					loopErr = ErrClosed
+				default:
+					loopErr = &LaggedError{}
+					_ = c.Close()
 				}
 				if loopErr != nil {
 					break
@@ -251,17 +254,34 @@ func (c *Client) SubscribeWithStart(ctx context.Context, params SubscribeParams,
 	if started != nil {
 		started(result)
 	}
+	cursor := result.Cursor
 	deliver := func(event Event) error {
 		if event.Type == EventLagged {
 			return &LaggedError{Cursor: event.ID}
 		}
-		return handle(event)
+		if err := handle(event); err != nil {
+			return err
+		}
+		cursor = event.ID
+		return nil
 	}
 	for {
+		select {
+		case <-c.done:
+			var lagged *LaggedError
+			if errors.As(c.err, &lagged) {
+				return result, &LaggedError{Cursor: cursor}
+			}
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
 		case <-c.done:
+			var lagged *LaggedError
+			if errors.As(c.err, &lagged) {
+				return result, &LaggedError{Cursor: cursor}
+			}
 			for {
 				select {
 				case event := <-c.events:

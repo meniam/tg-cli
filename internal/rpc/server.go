@@ -12,6 +12,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"tg-cli/internal/redact"
@@ -23,6 +24,8 @@ const (
 	MaxConcurrent = 16
 	// MaxConcurrentPerConn reserves capacity for other connections.
 	MaxConcurrentPerConn = 8
+	// MaxConnections bounds all open client connections.
+	MaxConnections = 64
 	// DefaultRequestTimeout is the deadline of one request.
 	DefaultRequestTimeout = 120 * time.Second
 )
@@ -41,7 +44,8 @@ type Server struct {
 	requestGuard func(Request) error
 	eventGuard   func(Event) bool
 	// RequestTimeout is the deadline of one request, DefaultRequestTimeout by default.
-	RequestTimeout time.Duration
+	RequestTimeout  time.Duration
+	responseTimeout time.Duration
 
 	log        *slog.Logger
 	baseCtx    context.Context
@@ -76,15 +80,16 @@ func NewServer(log *slog.Logger) *Server {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
-		RequestTimeout: DefaultRequestTimeout,
-		log:            log,
-		baseCtx:        ctx,
-		baseCancel:     cancel,
-		sem:            make(chan struct{}, MaxConcurrent),
-		handlers:       map[string]Handler{},
-		methodTimeouts: map[string]time.Duration{},
-		conns:          map[*serverConn]struct{}{},
-		listeners:      map[net.Listener]struct{}{},
+		RequestTimeout:  DefaultRequestTimeout,
+		responseTimeout: responseWriteTimeout,
+		log:             log,
+		baseCtx:         ctx,
+		baseCancel:      cancel,
+		sem:             make(chan struct{}, MaxConcurrent),
+		handlers:        map[string]Handler{},
+		methodTimeouts:  map[string]time.Duration{},
+		conns:           map[*serverConn]struct{}{},
+		listeners:       map[net.Listener]struct{}{},
 	}
 }
 
@@ -165,42 +170,84 @@ func (s *Server) Serve(l net.Listener) error {
 	s.listeners[l] = struct{}{}
 	s.mu.Unlock()
 
+	var delay time.Duration
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closing := s.closing
 			s.mu.Unlock()
-			if closing {
+			if closing || errors.Is(err, net.ErrClosed) {
 				return ErrServerClosed
+			}
+			var netErr net.Error
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				if delay == 0 {
+					delay = 5 * time.Millisecond
+				} else {
+					delay = min(delay*2, time.Second)
+				}
+				select {
+				case <-time.After(delay):
+				case <-s.baseCtx.Done():
+					return ErrServerClosed
+				}
+				continue
 			}
 			return err
 		}
-		go s.ServeConn(c)
+		delay = 0
+		sc := s.registerConn(c)
+		if sc == nil {
+			s.rejectConn(c)
+			continue
+		}
+		go s.serveConn(sc)
 	}
 }
 
 // ServeConn serves one connection until it closes. Closing the connection
 // cancels the context of its in-flight requests.
 func (s *Server) ServeConn(c net.Conn) {
-	sc := &serverConn{c: c}
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		_ = c.Close()
+	sc := s.registerConn(c)
+	if sc == nil {
+		s.rejectConn(c)
 		return
 	}
-	s.conns[sc] = struct{}{}
-	s.mu.Unlock()
+	s.serveConn(sc)
+}
 
+func (s *Server) registerConn(c net.Conn) *serverConn {
+	sc := &serverConn{c: c}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil
+	}
+	if len(s.conns) >= MaxConnections {
+		return nil
+	}
+	s.conns[sc] = struct{}{}
+	return sc
+}
+
+func (s *Server) rejectConn(c net.Conn) {
+	defer c.Close()
+	_ = (&frameWriter{w: c, timeout: responseWriteTimeout}).write(errorResponse(nil, CodeBusy, "too many connections"))
+}
+
+func (s *Server) serveConn(sc *serverConn) {
+	c := sc.c
 	ctx, cancel := context.WithCancel(s.baseCtx)
 	var wg sync.WaitGroup
-	w := &frameWriter{w: c}
-	s.readLoop(ctx, sc, newFrameReader(c), w, &wg)
+	w := &frameWriter{w: c, timeout: s.responseTimeout}
+	fr := newFrameReader(c)
+	fr.conn = c
+	s.readLoop(ctx, sc, fr, w, &wg)
 	cancel()
 	sc.stopSubscription()
-	wg.Wait()
 	_ = c.Close()
+	wg.Wait()
 
 	s.mu.Lock()
 	delete(s.conns, sc)
@@ -218,12 +265,16 @@ func (s *Server) readLoop(ctx context.Context, sc *serverConn, fr *frameReader, 
 		}
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
-			_ = w.write(errorResponse(nil, CodeParseError, "parse error"))
+			if w.write(errorResponse(nil, CodeParseError, "parse error")) != nil {
+				return
+			}
 			continue
 		}
 		if req.JSONRPC != Version || req.Method == "" {
 			if !req.IsNotification() {
-				_ = w.write(errorResponse(req.ID, CodeInvalidRequest, "invalid request"))
+				if w.write(errorResponse(req.ID, CodeInvalidRequest, "invalid request")) != nil {
+					return
+				}
 			}
 			continue
 		}
@@ -232,7 +283,9 @@ func (s *Server) readLoop(ctx context.Context, sc *serverConn, fr *frameReader, 
 		}
 		if sc.active.Load() >= MaxConcurrentPerConn {
 			if !req.IsNotification() {
-				_ = w.write(errorResponse(req.ID, CodeBusy, "too many parallel requests on this connection"))
+				if w.write(errorResponse(req.ID, CodeBusy, "too many parallel requests on this connection")) != nil {
+					return
+				}
 			}
 			continue
 		}
@@ -240,7 +293,9 @@ func (s *Server) readLoop(ctx context.Context, sc *serverConn, fr *frameReader, 
 		case s.sem <- struct{}{}:
 		default:
 			if !req.IsNotification() {
-				_ = w.write(errorResponse(req.ID, CodeBusy, "too many parallel requests"))
+				if w.write(errorResponse(req.ID, CodeBusy, "too many parallel requests")) != nil {
+					return
+				}
 			}
 			continue
 		}
@@ -259,7 +314,9 @@ func (s *Server) readLoop(ctx context.Context, sc *serverConn, fr *frameReader, 
 			if s.requestGuard != nil && (req.Method == MethodSubscribe || req.Method == MethodUnsubscribe) {
 				if err := s.requestGuard(req); err != nil {
 					e := s.toError(req.Method, err)
-					_ = w.write(Response{JSONRPC: Version, ID: req.ID, Error: e})
+					if w.write(Response{JSONRPC: Version, ID: req.ID, Error: e}) != nil {
+						_ = sc.c.Close()
+					}
 					return
 				}
 			}
